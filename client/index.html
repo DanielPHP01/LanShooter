@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Особняк 5×5 — Ilbirs Games</title>
+<link rel="stylesheet" href="/client/style.css">
+<script type="importmap">{ "imports": { "three": "/vendor/three.module.min.js" } }</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="menu" class="screen">
+  <div class="panel">
+    <div class="studio">Ilbirs Games</div>
+    <h1>ОСОБНЯК <span>5×5</span></h1>
+    <p class="sub">Командный шутер по локальной сети. Налётчики штурмуют особняк, охрана его защищает.</p>
+    <label>Имя <input id="inName" maxlength="16" placeholder="Игрок"></label>
+    <div class="teams">
+      <button data-team="0" class="team t0">Налётчики</button>
+      <button data-team="-1" class="team auto sel">Авто</button>
+      <button data-team="1" class="team t1">Охрана</button>
+    </div>
+    <label>Качество графики
+      <select id="inQuality">
+        <option value="auto">Авто (подстраивается под компьютер)</option>
+        <option value="low">Низкое — для слабых ноутбуков</option>
+        <option value="med">Среднее</option>
+        <option value="high">Высокое</option>
+      </select>
+    </label>
+    <button id="btnPlay" class="play">ИГРАТЬ</button>
+    <div id="menuMsg" class="msg"></div>
+    <div class="keys">WASD — бег, Shift — шаг (тихо), C или Ctrl — присесть, Пробел — прыжок<br>
+      ЛКМ — огонь, ПКМ — прицел снайперки, R — перезарядка, 1/2/Q/колесо — оружие<br>
+      B — закупка, Tab — счёт, Esc — пауза и настройки</div>
+  </div>
+</div>
+
+<div id="pause" class="screen hidden">
+  <div class="panel">
+    <h2>Пауза</h2>
+    <label>Чувствительность мыши <input id="inSens" type="range" min="0.2" max="4" step="0.05"> <b id="sensVal"></b></label>
+    <label>Громкость <input id="inVol" type="range" min="0" max="1" step="0.05"></label>
+    <label>Качество
+      <select id="inQuality2">
+        <option value="auto">Авто</option><option value="low">Низкое</option><option value="med">Среднее</option><option value="high">Высокое</option>
+      </select>
+    </label>
+    <div class="teams">
+      <button id="btnTeam0" class="team t0">В налётчики</button>
+      <button id="btnTeam1" class="team t1">В охрану</button>
+    </div>
+    <button id="btnResume" class="play">ПРОДОЛЖИТЬ</button>
+    <p class="sub">Щёлкните по игре, чтобы захватить мышь.</p>
+  </div>
+</div>
+
+<div id="hud" class="hidden">
+  <div id="cross"><i class="l"></i><i class="r"></i><i class="u"></i><i class="d"></i></div>
+  <div id="scope" class="hidden"></div>
+  <div id="hitmark" class="hidden">✕</div>
+  <div id="dmg"></div>
+  <div id="top">
+    <div class="sc t0"><b id="sc0">0</b><small id="al0"></small></div>
+    <div id="timer">0:00</div>
+    <div class="sc t1"><b id="sc1">0</b><small id="al1"></small></div>
+  </div>
+  <div id="feed"></div>
+  <div id="notes"></div>
+  <div id="center"></div>
+  <div id="spec"></div>
+  <div id="bl">
+    <div class="stat"><span class="ico">✚</span><b id="hp">100</b></div>
+    <div class="stat"><span class="ico">⛨</span><b id="ar">0</b></div>
+  </div>
+  <div id="money">$ <b id="mn">800</b> <span id="buyz">B — закупка</span></div>
+  <div id="br">
+    <div id="wname"></div>
+    <div class="stat"><b id="mag">12</b><small> / <span id="res">48</span></small></div>
+  </div>
+  <div id="fps"></div>
+  <div id="board" class="hidden"></div>
+  <div id="buy" class="hidden"></div>
+</div>
+
+<div id="loading" class="screen hidden"><div class="panel"><h2 id="loadMsg">Загрузка карты…</h2></div></div>
+
+<script type="module" src="/client/main.js"></script>
+</body>
+</html>
