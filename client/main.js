@@ -4,7 +4,7 @@ import { MAP } from '../shared/map_mansion.js';
 import { World } from '../shared/world.js';
 import { simCmd, newBody, DT, K, eyeHeight } from '../shared/movement.js';
 import { WEAPONS, newInventory, unpackInv, currentSpread, BUY_LIST } from '../shared/weapons.js';
-import { lightAt } from '../shared/mapgeom.js';
+import { lightLevel } from '../shared/mapgeom.js';
 import { buildWorldMeshes } from './world_mesh.js';
 import { Actor, ViewModel } from './models.js';
 import { Fx } from './fx.js';
@@ -34,7 +34,7 @@ function applySize() {
   vm.cam.aspect = camera.aspect; vm.cam.updateProjectionMatrix();
 }
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(new THREE.Color(0.72, 0.8, 0.9), 70, 260);
+scene.fog = new THREE.Fog(new THREE.Color(0.8, 0.83, 0.84), 48, 250);   // дымка у горизонта, как в небе
 const camera = new THREE.PerspectiveCamera(72, 1, 0.05, 600);
 camera.rotation.order = 'YXZ';
 const vm = new ViewModel();
@@ -62,8 +62,8 @@ const S = {
 // ---------- мир ----------
 $('loading').classList.remove('hidden');
 let worldInfo = null;
-setTimeout(() => {
-  worldInfo = buildWorldMeshes(MAP, world, scene);
+setTimeout(async () => {
+  worldInfo = await buildWorldMeshes(MAP, world, scene);
   $('loading').classList.add('hidden');
   applySize();
   menuInit();
@@ -413,8 +413,7 @@ function frame() {
   const relight = lightT <= 0;
   if (relight) {
     lightT = 0.2;
-    const c = lightAt(MAP, world, camX, camY - 0.3, camZ, 0, 1, 0);
-    myLight.v = Math.max(0.35, Math.min(1.35, (c[0] + c[1] + c[2]) / 3));
+    myLight.v = lightLevel(MAP, world, camX, camY - 0.3, camZ, 0, 1, 0);
   }
 
   // чужие игроки
@@ -426,8 +425,7 @@ function frame() {
     if (a && a.team !== s.team) { a.dispose(scene); a = null; }
     if (!a) { a = new Actor(scene, s.team); a.stepT = 0; S.actors.set(id, a); }
     if (relight) {
-      const c = lightAt(MAP, world, s.x, s.y + 1.3, s.z, 0, 1, 0);
-      a.light = Math.max(0.35, Math.min(1.35, (c[0] + c[1] + c[2]) / 3));
+      a.light = lightLevel(MAP, world, s.x, s.y + 1.3, s.z, 0, 1, 0);
     }
     a.update(s, dt);
     a.group.visible = !(id === S.specId && !S.alive);

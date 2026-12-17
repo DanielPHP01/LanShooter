@@ -33,7 +33,7 @@ const TEAM_LOOK = [
   { jacket: [0.16, 0.24, 0.44], pants: [0.12, 0.16, 0.3], head: [0.14, 0.18, 0.3], band: [0.35, 0.65, 1.0], boots: [0.08, 0.08, 0.1], extra: [0.08, 0.1, 0.18] },
 ];
 const SKIN = [0.82, 0.62, 0.48];
-const GUN = [0.16, 0.16, 0.17], GUN2 = [0.32, 0.22, 0.12];
+const GUN = [0.3, 0.31, 0.34], GUN2 = [0.5, 0.32, 0.17];   // вороненая сталь и приклад из дерева
 
 // длина ствола по типу оружия: 0 пистолет, 1 ПП, 2 винтовка, 3 снайперка
 const GUN_PARTS = [
@@ -42,6 +42,23 @@ const GUN_PARTS = [
   [[0.07, 0.12, 0.62, 0, 0, -0.31, GUN], [0.06, 0.1, 0.22, 0, -0.02, 0.06, GUN2], [0.05, 0.18, 0.08, 0, -0.12, -0.28, GUN], [0.03, 0.03, 0.2, 0, 0.01, -0.7, GUN]],
   [[0.07, 0.11, 0.8, 0, 0, -0.4, GUN2], [0.04, 0.04, 0.3, 0, 0.01, -0.94, GUN], [0.06, 0.06, 0.28, 0, 0.1, -0.35, GUN]],
 ];
+
+// Мягкое пятно тени под ногами (дешевле настоящих теней, и выглядит естественно).
+let blobTexCache = null;
+function blobTex() {
+  if (blobTexCache) return blobTexCache;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(0,0,0,0.8)');
+  gr.addColorStop(0.45, 'rgba(0,0,0,0.5)');
+  gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 64, 64);
+  blobTexCache = new THREE.CanvasTexture(c);
+  return blobTexCache;
+}
 
 export class Actor {
   constructor(scene, team) {
@@ -80,6 +97,10 @@ export class Actor {
     this.upper.add(this.torso, this.head, this.arms);
     this.group.add(this.legL, this.legR, this.upper);
     scene.add(this.group);
+    this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.1), new THREE.MeshBasicMaterial({ map: blobTex(), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+    this.shadow.rotation.x = -Math.PI / 2;
+    this.shadow.renderOrder = 1;
+    scene.add(this.shadow);
     this.phase = 0; this.deadT = 0; this.flashT = 0; this.wpn = -1; this.crouchK = 0;
     this.light = 1;
   }
@@ -97,6 +118,9 @@ export class Actor {
     const g = this.group;
     g.visible = true;
     g.position.set(s.x, s.y, s.z);
+    this.shadow.visible = !!s.alive;
+    this.shadow.position.set(s.x, s.y + 0.012, s.z);
+    this.shadow.scale.setScalar(s.c ? 0.85 : 1);
     g.rotation.y = s.yaw;
     if (!s.alive) {
       this.deadT = Math.min(1, this.deadT + dt * 3);
@@ -125,6 +149,8 @@ export class Actor {
   }
   dispose(scene) {
     scene.remove(this.group);
+    scene.remove(this.shadow);
+    this.shadow.geometry.dispose(); this.shadow.material.dispose();
     this.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
     this.mat.dispose();
   }
