@@ -77,6 +77,40 @@ function blobTex() {
   return blobTexCache;
 }
 
+// вспышка выстрела: звезда с лучами, а не плоский квадрат
+let flashTexCache = null;
+function flashTexture() {
+  if (flashTexCache) return flashTexCache;
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, 'rgba(255,250,225,1)');
+  gr.addColorStop(0.18, 'rgba(255,214,120,0.95)');
+  gr.addColorStop(0.5, 'rgba(255,140,40,0.3)');
+  gr.addColorStop(1, 'rgba(255,120,20,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2 + 0.3 * (i % 2), len = 44 + (i % 3) * 14;
+    g.save();
+    g.translate(64, 64);
+    g.rotate(a);
+    const sg = g.createLinearGradient(0, 0, len, 0);
+    sg.addColorStop(0, 'rgba(255,230,160,0.9)');
+    sg.addColorStop(1, 'rgba(255,160,60,0)');
+    g.fillStyle = sg;
+    g.beginPath(); g.moveTo(0, -3); g.lineTo(len, 0); g.lineTo(0, 3); g.closePath(); g.fill();
+    g.restore();
+  }
+  flashTexCache = new THREE.CanvasTexture(c);
+  flashTexCache.colorSpace = THREE.NoColorSpace;
+  return flashTexCache;
+}
+function flashMat() {
+  return new THREE.MeshBasicMaterial({ map: flashTexture(), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+}
+
 export class Actor {
   constructor(scene, team) {
     this.team = team;
@@ -108,7 +142,7 @@ export class Actor {
       this.arms.add(m);
       return m;
     });
-    this.flash = new THREE.Mesh(new THREE.PlaneGeometry(0.35, 0.35), new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    this.flash = new THREE.Mesh(new THREE.PlaneGeometry(0.45, 0.45), flashMat());
     this.flash.visible = false;
     this.arms.add(this.flash);
     this.upper.add(this.torso, this.head, this.arms);
@@ -158,7 +192,7 @@ export class Actor {
     this.legL.position.y = this.legR.position.y = 0.85 - ck * 0.38;
     this.legL.position.z = this.legR.position.z = ck * 0.18;
     this.upper.position.y = -ck * 0.5;
-    this.arms.rotation.x = s.pitch;
+    this.arms.rotation.x = s.pitch + (s.g ? Math.sin(this.phase * 2) * 0.035 * sp : 0);   // руки покачиваются при ходьбе
     this.head.rotation.x = s.pitch * 0.5;
     this.upper.rotation.y = 0;
     if (this.flashT > 0) { this.flashT -= dt; this.flash.visible = true; } else this.flash.visible = false;
@@ -199,7 +233,7 @@ export class ViewModel {
     this.scene.add(this.root);
     this.models = {};
     this.team = -1;
-    this.flash = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.22), new THREE.MeshBasicMaterial({ color: 0xffd890, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    this.flash = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.3), flashMat());
     this.root.add(this.flash);
     this.kick = 0; this.bob = 0; this.swayX = 0; this.swayY = 0; this.switchT = 0; this.flashT = 0; this.cur = -1;
   }
@@ -231,6 +265,6 @@ export class ViewModel {
     this.root.rotation.set(this.kick * 0.07 - rk * 0.6, rk * 0.3, rk * 0.25);
     this.flash.position.set(0, 0.0, MUZZLE_Z[w] || -0.3);
     this.flash.visible = this.flashT > 0; this.flashT -= dt;
-    this.mat.color.setScalar(light);
+    this.mat.color.setScalar(Math.max(0.92, light));   // оружие у камеры не темнеет в тёмной комнате
   }
 }

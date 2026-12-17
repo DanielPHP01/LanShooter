@@ -138,10 +138,10 @@ class Part:
 
 # ---------- палитра ----------
 SKIN = material('skin', (0.80, 0.60, 0.46), 0.6)
-METAL = material('gunmetal', (0.20, 0.21, 0.23), 0.35, 0.8)
-DARK = material('dark_polymer', (0.07, 0.07, 0.08), 0.5, 0.2)
+METAL = material('gunmetal', (0.34, 0.35, 0.38), 0.35, 0.8)
+DARK = material('dark_polymer', (0.13, 0.13, 0.14), 0.5, 0.2)
 WOOD = material('walnut', (0.42, 0.25, 0.12), 0.55)
-GRIP = material('grip', (0.09, 0.07, 0.06), 0.7)
+GRIP = material('grip', (0.17, 0.13, 0.10), 0.7)
 TEAM = {
     0: dict(jacket=(0.40, 0.33, 0.20), pants=(0.25, 0.24, 0.21), boots=(0.13, 0.10, 0.08), vest=(0.30, 0.27, 0.18),
             cap=(0.62, 0.12, 0.08), visor=(0.10, 0.10, 0.10), helmet=(0.20, 0.18, 0.14)),

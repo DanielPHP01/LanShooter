@@ -1,6 +1,24 @@
 // Эффекты одним вызовом отрисовки на тип: трассеры, искры, кровь, следы пуль на стенах.
 import * as THREE from 'three';
 
+// круглый спрайт для частиц: без него точки рисуются квадратами
+let dotTex = null;
+function dotTexture() {
+  if (dotTex) return dotTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(16, 16, 1, 16, 16, 16);
+  gr.addColorStop(0, 'rgba(255,255,255,1)');
+  gr.addColorStop(0.6, 'rgba(255,255,255,0.9)');
+  gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 32, 32);
+  dotTex = new THREE.CanvasTexture(c);
+  dotTex.colorSpace = THREE.NoColorSpace;
+  return dotTex;
+}
+
 export class Fx {
   constructor(scene) {
     // трассеры
@@ -20,9 +38,10 @@ export class Fx {
     this.pVel = new Float32Array(this.PN * 3); this.pLife = new Float32Array(this.PN); this.pBase = new Float32Array(this.PN * 3);
     pg.setAttribute('position', new THREE.BufferAttribute(this.pPos, 3));
     pg.setAttribute('color', new THREE.BufferAttribute(this.pCol, 3));
-    this.points = new THREE.Points(pg, new THREE.PointsMaterial({ size: 0.07, vertexColors: true, sizeAttenuation: true }));
+    this.points = new THREE.Points(pg, new THREE.PointsMaterial({ size: 0.07, vertexColors: true, sizeAttenuation: true, map: dotTexture(), transparent: true, depthWrite: false }));
     this.points.frustumCulled = false;
     this.pi = 0;
+    this.cam = [0, 0, 0];   // камера: брызги прямо у неё не рисуем
     for (let i = 0; i < this.PN; i++) this.pPos[i * 3 + 1] = -999;
     scene.add(this.points);
     // следы пуль
@@ -51,6 +70,8 @@ export class Fx {
 
   burst(p, n, color, speed, life, normal) {
     for (let k = 0; k < n; k++) {
+      const dx = p.x - this.cam[0], dy = p.y - this.cam[1], dz = p.z - this.cam[2];
+      if (dx * dx + dy * dy + dz * dz < 0.5) continue;
       const i = this.pi++ % this.PN, o = i * 3;
       this.pPos[o] = p.x; this.pPos[o + 1] = p.y; this.pPos[o + 2] = p.z;
       let vx = (Math.random() - 0.5) * speed, vy = Math.random() * speed * 0.8, vz = (Math.random() - 0.5) * speed;

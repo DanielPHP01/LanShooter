@@ -403,6 +403,7 @@ function frame() {
     } else { camX = 0; camY = 14; camZ = -34; camYaw = Math.PI; camPitch = -0.35; specName = 'Наблюдение'; }
   }
   camera.position.set(camX, camY, camZ);
+  fx.cam[0] = camX; fx.cam[1] = camY; fx.cam[2] = camZ;
   camera.rotation.set(camPitch, camYaw, 0);
   const inv = S.me.inv;
   const scoped = S.alive && inv.sc && inv[inv.cur] && WEAPONS[inv[inv.cur].id].scope;
@@ -476,7 +477,7 @@ function frame() {
 
 // ---------- для автоматических проверок ----------
 window.__LAN__ = {
-  S, world, renderer,
+  S, world, renderer, scene, camera,
   get ready() { return !!worldInfo; },
   info: () => ({ world: worldInfo && { verts: worldInfo.verts, ms: worldInfo.ms }, calls: renderer.info.render.calls, tris: renderer.info.render.triangles, scale: renderScale,
     myId: S.myId, team: S.team, alive: S.alive, hp: S.hp, phase: S.phase, round: S.round, score: S.score, players: S.interp.size,
