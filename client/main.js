@@ -7,6 +7,7 @@ import { WEAPONS, newInventory, unpackInv, currentSpread, BUY_LIST } from '../sh
 import { lightLevel } from '../shared/mapgeom.js';
 import { buildWorldMeshes } from './world_mesh.js';
 import { Actor, ViewModel } from './models.js';
+import { loadModels } from './assets.js';
 import { Fx } from './fx.js';
 import { Sfx } from './audio.js';
 import { Hud, WPN_BY_CODE } from './hud.js';
@@ -63,6 +64,7 @@ const S = {
 $('loading').classList.remove('hidden');
 let worldInfo = null;
 setTimeout(async () => {
+  await loadModels();
   worldInfo = await buildWorldMeshes(MAP, world, scene);
   $('loading').classList.add('hidden');
   applySize();

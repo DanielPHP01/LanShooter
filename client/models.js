@@ -1,5 +1,6 @@
 // Модели из коробок: бойцы двух команд, оружие в руках (вид от первого лица) и вспышки.
 import * as THREE from 'three';
+import { part, hasModels } from './assets.js';
 
 const SHADE = [0.8, 0.8, 1.0, 0.55, 0.92, 0.7]; // +x -x +y -y +z -z
 
@@ -43,6 +44,22 @@ const GUN_PARTS = [
   [[0.07, 0.11, 0.8, 0, 0, -0.4, GUN2], [0.04, 0.04, 0.3, 0, 0.01, -0.94, GUN], [0.06, 0.06, 0.28, 0, 0.1, -0.35, GUN]],
 ];
 
+const WPN_NAMES = ['wpn_pistol', 'wpn_smg', 'wpn_rifle', 'wpn_sniper'];
+// Деталь из Blender (клон с общими буферами) или из коробок, если модели не загрузились
+function piece(name, mat, fallback) {
+  const src = hasModels() ? part(name) : null;
+  if (!src) return new THREE.Mesh(fallback(), mat);
+  const o = src.clone();
+  o.traverse((c) => { if (c.isMesh) c.material = mat; });
+  return o;
+}
+// Вид от первого лица: оружие и руки под него
+function vmModel(w, team, mat) {
+  const g = new THREE.Group();
+  g.add(piece(WPN_NAMES[w], mat, null), piece(`vm_t${team}_arms_w${w}`, mat, null));
+  return g;
+}
+
 // Мягкое пятно тени под ногами (дешевле настоящих теней, и выглядит естественно).
 let blobTexCache = null;
 function blobTex() {
@@ -67,25 +84,25 @@ export class Actor {
     this.mat = new THREE.MeshBasicMaterial({ vertexColors: true });
     this.group = new THREE.Group();
     const leg = () => boxesGeometry([[0.19, 0.73, 0.21, 0, -0.365, 0, L.pants], [0.2, 0.13, 0.26, 0, -0.79, -0.02, L.boots]]);
-    this.legL = new THREE.Mesh(leg(), this.mat); this.legL.position.set(-0.11, 0.85, 0);
-    this.legR = new THREE.Mesh(leg(), this.mat); this.legR.position.set(0.11, 0.85, 0);
+    this.legL = piece(`t${team}_leg`, this.mat, leg); this.legL.position.set(-0.11, 0.85, 0);
+    this.legR = piece(`t${team}_leg`, this.mat, leg); this.legR.position.set(0.11, 0.85, 0);
     this.upper = new THREE.Group();
     const torsoParts = [[0.5, 0.6, 0.28, 0, 1.15, 0, L.jacket], [0.52, 0.08, 0.3, 0, 0.9, 0, L.extra]];
     if (team === 1) torsoParts.push([0.46, 0.4, 0.32, 0, 1.2, 0, L.extra]);
     torsoParts.push([0.08, 0.1, 0.3, -0.27, 1.32, 0, L.band]);
-    this.torso = new THREE.Mesh(boxesGeometry(torsoParts), this.mat);
+    this.torso = piece(`t${team}_torso`, this.mat, () => boxesGeometry(torsoParts));
     const headParts = [[0.26, 0.28, 0.26, 0, 0.14, 0, team === 0 ? L.head : SKIN]];
     if (team === 0) { headParts.push([0.2, 0.05, 0.02, 0, 0.17, -0.135, SKIN], [0.27, 0.05, 0.27, 0, 0.04, 0, L.band]); }
     else { headParts.push([0.3, 0.12, 0.3, 0, 0.3, 0.01, L.head], [0.2, 0.06, 0.03, 0, 0.17, -0.14, [0.1, 0.1, 0.1]]); }
-    this.head = new THREE.Mesh(boxesGeometry(headParts), this.mat); this.head.position.set(0, 1.46, 0);
+    this.head = piece(`t${team}_head`, this.mat, () => boxesGeometry(headParts)); this.head.position.set(0, 1.46, 0);
     this.arms = new THREE.Group(); this.arms.position.set(0, 1.36, 0);
-    this.armMesh = new THREE.Mesh(boxesGeometry([
+    this.armMesh = piece(`t${team}_arms`, this.mat, () => boxesGeometry([
       [0.12, 0.12, 0.42, 0.24, -0.04, -0.17, L.jacket], [0.11, 0.11, 0.1, 0.18, -0.08, -0.42, SKIN],
       [0.12, 0.12, 0.42, -0.2, -0.06, -0.2, L.jacket], [0.11, 0.11, 0.1, -0.06, -0.08, -0.5, SKIN],
-    ]), this.mat);
+    ]));
     this.arms.add(this.armMesh);
-    this.guns = GUN_PARTS.map((p) => {
-      const m = new THREE.Mesh(boxesGeometry(p), this.mat);
+    this.guns = GUN_PARTS.map((p, i) => {
+      const m = piece(WPN_NAMES[i], this.mat, () => boxesGeometry(p));
       m.position.set(0.1, -0.04, -0.36);
       m.visible = false;
       this.arms.add(m);
@@ -108,8 +125,8 @@ export class Actor {
     if (w === this.wpn) return;
     this.wpn = w;
     this.guns.forEach((g, i) => { g.visible = i === w; });
-    const len = [0.3, 0.5, 0.75, 0.95][w] || 0.3;
-    this.flash.position.set(0.1, -0.02, -0.36 - len - 0.05);
+    const len = [0.26, 0.48, 0.84, 0.96][w] || 0.26;
+    this.flash.position.set(0.1, -0.02, -0.36 - len - 0.03);
   }
   muzzle() { this.flashT = 0.06; this.flash.rotation.z = Math.random() * 3; }
   muzzleWorld(out) { this.flash.updateWorldMatrix(true, false); return out.setFromMatrixPosition(this.flash.matrixWorld); }
@@ -151,7 +168,7 @@ export class Actor {
     scene.remove(this.group);
     scene.remove(this.shadow);
     this.shadow.geometry.dispose(); this.shadow.material.dispose();
-    this.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
+    this.group.traverse((o) => { if (o.geometry && !o.geometry.userData.shared) o.geometry.dispose(); });
     this.mat.dispose();
   }
 }
@@ -189,10 +206,10 @@ export class ViewModel {
   setTeam(team) {
     if (team === this.team) return;
     this.team = team;
-    for (const k in this.models) { this.root.remove(this.models[k]); this.models[k].geometry.dispose(); }
+    for (const k in this.models) { this.root.remove(this.models[k]); if (this.models[k].geometry) this.models[k].geometry.dispose(); }
     this.models = {};
     for (let w = 0; w < 4; w++) {
-      const m = new THREE.Mesh(boxesGeometry(vmParts(w, team)), this.mat);
+      const m = hasModels() ? vmModel(w, team, this.mat) : new THREE.Mesh(boxesGeometry(vmParts(w, team)), this.mat);
       m.visible = false;
       this.root.add(m);
       this.models[w] = m;
