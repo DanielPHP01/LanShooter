@@ -2,7 +2,7 @@
 // Нужен сервер с LAN_DEV=1 (телепорт и бессмертие для снимков).
 const path = require('path');
 const fs = require('fs');
-const { chromium } = require(process.env.PW || path.join(process.env.HOME, 'skisim-worker/tools/node_modules/playwright'));
+const { chromium } = require(process.env.PW || 'playwright');
 const PORT = process.env.PORT || 8090;
 const BASE = `http://127.0.0.1:${PORT}/`;
 const OUT = path.join(__dirname, 'out');
