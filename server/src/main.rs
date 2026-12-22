@@ -108,10 +108,14 @@ fn run(a: Args) -> Result<(), String> {
     let urls: Vec<(String, bool)> = if a.local { vec![] } else { lan::addresses().iter().map(|(ip, vpn)| (format!("http://{ip}:{port}"), *vpn)).collect() };
     let info = format!("{{\"urls\":[{}]}}", urls.iter().filter(|u| !u.1).map(|u| quote(&u.0)).collect::<Vec<_>>().join(","));
 
-    let embedded = vec![
+    macro_rules! web {
+        ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
+    }
+    let mut embedded = web!["index.html", "style.css", "boot.js", "game.wasm", "actors.glb", "weapons.glb"];
+    embedded.extend([
         ("/bake.bin", "application/octet-stream", bake().into()),
         ("/info.json", "application/json", info.into_bytes().into()),
-    ];
+    ]);
     let files = Arc::new(Files { embedded, www: a.www.clone() });
     let mut game = Game::new(rng::Rng::from_os(), a.dev, false);
     let (tx, rx) = channel();

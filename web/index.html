@@ -4,34 +4,35 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Особняк 5×5 — Ilbirs Games</title>
-<link rel="stylesheet" href="/client/style.css">
-<script type="importmap">{ "imports": { "three": "/vendor/three.module.min.js" } }</script>
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <canvas id="view"></canvas>
+<canvas id="overlay"></canvas>
 
 <div id="menu" class="screen">
   <div class="panel">
     <div class="studio">Ilbirs Games</div>
     <h1>ОСОБНЯК <span>5×5</span></h1>
     <p class="sub">Командный шутер по локальной сети. Налётчики штурмуют особняк, охрана его защищает.</p>
-    <label>Имя <input id="inName" maxlength="16" placeholder="Игрок"></label>
+    <label>Имя <input id="inName" data-set="name" maxlength="16" placeholder="Игрок"></label>
     <div class="teams">
-      <button data-team="0" class="team t0">Налётчики</button>
-      <button data-team="-1" class="team auto sel">Авто</button>
-      <button data-team="1" class="team t1">Охрана</button>
+      <button id="team0" data-ui="team:0" class="team t0">Налётчики</button>
+      <button id="teamA" data-ui="team:-1" class="team">Авто</button>
+      <button id="team1" data-ui="team:1" class="team t1">Охрана</button>
     </div>
     <label>Качество графики
-      <select id="inQuality">
+      <select id="inQuality" data-set="quality">
         <option value="auto">Авто (подстраивается под компьютер)</option>
         <option value="low">Низкое — для слабых ноутбуков</option>
         <option value="med">Среднее</option>
         <option value="high">Высокое</option>
       </select>
     </label>
-    <button id="btnPlay" class="play">ИГРАТЬ</button>
+    <button data-ui="play" class="play">ИГРАТЬ</button>
     <div id="menuMsg" class="msg"></div>
-    <div class="keys">WASD — бег, Shift — шаг (тихо), C или Ctrl — присесть, Пробел — прыжок<br>
+    <div id="lan"></div>
+    <div class="keys">WASD — бег, Shift — шаг (тихо), C — присесть, Пробел — прыжок<br>
       ЛКМ — огонь, ПКМ — прицел снайперки, R — перезарядка, 1/2/Q/колесо — оружие<br>
       B — закупка, Tab — счёт, Esc — пауза и настройки</div>
   </div>
@@ -40,18 +41,18 @@
 <div id="pause" class="screen hidden">
   <div class="panel">
     <h2>Пауза</h2>
-    <label>Чувствительность мыши <input id="inSens" type="range" min="0.2" max="4" step="0.05"> <b id="sensVal"></b></label>
-    <label>Громкость <input id="inVol" type="range" min="0" max="1" step="0.05"></label>
+    <label>Чувствительность мыши <input id="inSens" data-set="sens" type="range" min="0.2" max="4" step="0.05"> <b id="sensVal"></b></label>
+    <label>Громкость <input id="inVol" data-set="vol" type="range" min="0" max="1" step="0.05"></label>
     <label>Качество
-      <select id="inQuality2">
+      <select id="inQuality2" data-set="quality">
         <option value="auto">Авто</option><option value="low">Низкое</option><option value="med">Среднее</option><option value="high">Высокое</option>
       </select>
     </label>
     <div class="teams">
-      <button id="btnTeam0" class="team t0">В налётчики</button>
-      <button id="btnTeam1" class="team t1">В охрану</button>
+      <button data-ui="join:0" class="team t0">В налётчики</button>
+      <button data-ui="join:1" class="team t1">В охрану</button>
     </div>
-    <button id="btnResume" class="play">ПРОДОЛЖИТЬ</button>
+    <button data-ui="resume" class="play">ПРОДОЛЖИТЬ</button>
     <p class="sub">Щёлкните по игре, чтобы захватить мышь.</p>
   </div>
 </div>
@@ -85,8 +86,8 @@
   <div id="buy" class="hidden"></div>
 </div>
 
-<div id="loading" class="screen hidden"><div class="panel"><h2 id="loadMsg">Загрузка карты…</h2></div></div>
+<div id="loading" class="screen"><div class="panel"><h2 id="loadMsg">Загрузка карты…</h2></div></div>
 
-<script type="module" src="/client/main.js"></script>
+<script src="/boot.js"></script>
 </body>
 </html>

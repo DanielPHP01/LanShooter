@@ -1,6 +1,7 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif; color: #e9edf2; user-select: none; }
 #view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; image-rendering: pixelated; }
+#overlay { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 6; }
 .hidden { display: none !important; }
 
 .screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: radial-gradient(ellipse at center, rgba(20,26,34,.72), rgba(5,7,10,.92)); z-index: 20; }
@@ -21,6 +22,8 @@ button { font: inherit; cursor: pointer; }
 .play { width: 100%; padding: 14px; margin-top: 8px; font-size: 20px; font-weight: bold; letter-spacing: 3px; background: #c98a2c; color: #1b1206; border: none; box-shadow: 0 4px 0 #6d4512; }
 .play:active { transform: translateY(2px); box-shadow: 0 2px 0 #6d4512; }
 .msg { color: #ff9a8a; min-height: 20px; margin-top: 10px; font-size: 14px; }
+#lan { font-size: 14px; color: #a9b6c4; }
+#lan b { display: block; color: #9be27a; font-size: 17px; user-select: text; }
 .keys { margin-top: 14px; font-size: 12px; color: #8494a6; line-height: 1.6; }
 
 #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; font-weight: bold; text-shadow: 1px 1px 0 #000, 0 0 4px rgba(0,0,0,.7); }
@@ -28,13 +31,15 @@ button { font: inherit; cursor: pointer; }
 #cross i { position: absolute; background: #7dff8a; box-shadow: 0 0 0 1px rgba(0,0,0,.6); }
 #cross .l, #cross .r { width: 8px; height: 2px; top: -1px; }
 #cross .u, #cross .d { width: 2px; height: 8px; left: -1px; }
+#cross .l { left: calc(var(--gap, 6px) * -1 - 8px); } #cross .r { left: var(--gap, 6px); }
+#cross .u { top: calc(var(--gap, 6px) * -1 - 8px); } #cross .d { top: var(--gap, 6px); }
 #scope { position: absolute; inset: 0; background: radial-gradient(circle at center, transparent 0 34vh, #000 34.3vh); }
 #scope::before, #scope::after { content: ""; position: absolute; background: #000; }
 #scope::before { left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px; }
 #scope::after { top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; }
 #hitmark { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -52%); font-size: 26px; color: #fff; }
 #hitmark.head { color: #ff4040; }
-#dmg { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 55%, rgba(200,0,0,.65)); transition: opacity .5s; }
+#dmg { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 55%, rgba(200,0,0,.65)); }
 
 #top { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: stretch; }
 #top .sc { min-width: 74px; padding: 4px 10px; text-align: center; background: rgba(0,0,0,.45); border-bottom: 3px solid; }

@@ -1,0 +1,20 @@
+[package]
+name = "osobnyak-client"
+version = "2.0.0"
+edition = "2021"
+description = "Особняк 5×5: клиент для браузера (WebAssembly + WebGL2)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+osobnyak-core = { path = "../core" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
