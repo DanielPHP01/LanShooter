@@ -1,0 +1,8 @@
+[package]
+name = "osobnyak-core"
+version = "2.0.0"
+edition = "2021"
+description = "Общая часть игры: карта, столкновения, движение, оружие, свет, навигация, протокол"
+
+[lib]
+name = "osobnyak_core"

@@ -1,0 +1,8 @@
+[package]
+name = "osobnyak"
+version = "2.0.0"
+edition = "2021"
+description = "Особняк 5×5: сервер игры для локальной сети, один файл без зависимостей"
+
+[dependencies]
+osobnyak-core = { path = "../core" }
