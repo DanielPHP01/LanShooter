@@ -7,6 +7,7 @@ mod gfx;
 mod hud;
 mod m4;
 mod models;
+mod overlay;
 mod sys;
 
 use app::{App, Files};
@@ -99,8 +100,8 @@ pub extern "C" fn mouse_button(b: i32, down: i32) {
     app(|a| a.mouse_button(b as usize, down != 0));
 }
 #[no_mangle]
-pub extern "C" fn wheel(_dir: f64) {
-    app(|a| a.wheel());
+pub extern "C" fn wheel(dir: f64) {
+    app(|a| a.wheel(dir > 0.0));
 }
 #[no_mangle]
 pub extern "C" fn lock_changed(on: i32) {

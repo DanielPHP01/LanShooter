@@ -91,7 +91,6 @@ pub enum Kind {
     Star = 1,
     Flat = 2,
     Shadow = 3,
-    #[allow(dead_code)]
     Smoke = 4,
     Tracer = 5,
 }

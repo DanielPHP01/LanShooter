@@ -105,18 +105,20 @@ fn main() {
 fn run(a: Args) -> Result<(), String> {
     let listener = listen(&a)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let urls: Vec<(String, bool)> = if a.local { vec![] } else { lan::addresses().iter().map(|(ip, vpn)| (format!("http://{ip}:{port}"), *vpn)).collect() };
-    let info = format!("{{\"urls\":[{}]}}", urls.iter().filter(|u| !u.1).map(|u| quote(&u.0)).collect::<Vec<_>>().join(","));
+    // адрес меняется вместе с сетью (другой Wi-Fi, вставили кабель), поэтому каждый раз спрашиваем заново
+    let local = a.local;
+    let urls = move || -> Vec<(String, bool)> {
+        let list = if local { vec![] } else { lan::addresses() };
+        list.iter().map(|(ip, vpn)| (format!("http://{ip}:{port}"), *vpn)).collect()
+    };
+    let info = move || format!("{{\"urls\":[{}]}}", urls().iter().filter(|u| !u.1).map(|u| quote(&u.0)).collect::<Vec<_>>().join(","));
 
     macro_rules! web {
         ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
     }
     let mut embedded = web!["index.html", "style.css", "boot.js", "game.wasm", "actors.glb", "weapons.glb"];
-    embedded.extend([
-        ("/bake.bin", "application/octet-stream", bake().into()),
-        ("/info.json", "application/json", info.into_bytes().into()),
-    ]);
-    let files = Arc::new(Files { embedded, www: a.www.clone() });
+    embedded.push(("/bake.bin", "application/octet-stream", bake().into()));
+    let files = Arc::new(Files { embedded, www: a.www.clone(), info: Box::new(info) });
     let mut game = Game::new(rng::Rng::from_os(), a.dev, false);
     let (tx, rx) = channel();
     std::thread::spawn(move || net::serve(listener, files, tx));
@@ -124,11 +126,24 @@ fn run(a: Args) -> Result<(), String> {
     println!("──────────────────────────────────────────────");
     println!(" Особняк 5×5 — сервер запущен (Ilbirs Games)");
     println!(" На этом компьютере:  http://localhost:{port}");
-    for (u, vpn) in &urls {
-        println!(" Другим в сети:       {u}{}", if *vpn { "  (VPN, соседям обычно не виден)" } else { "" });
-    }
+    let show = |list: &[(String, bool)]| {
+        for (u, vpn) in list {
+            println!(" Другим в сети:       {u}{}", if *vpn { "  (VPN, соседям обычно не виден)" } else { "" });
+        }
+    };
+    let mut shown = urls();
+    show(&shown);
     println!(" Остановить: Ctrl+C");
     println!("──────────────────────────────────────────────");
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let now = urls();
+        if now != shown {
+            println!(" Адрес в сети изменился:");
+            show(&now);
+            shown = now;
+        }
+    });
     if a.open {
         lan::open_browser(&format!("http://localhost:{port}"));
     }

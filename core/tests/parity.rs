@@ -88,7 +88,7 @@ fn movement_and_weapons() {
             let seq = i as i32 + 1;
             let cmd = Cmd { seq, k: c.at(0).int() as u32, yaw: c.at(1).num(), pitch: c.at(2).num(), rt: 0.0 };
             if let Some(f) = sim_cmd(&w, &mut p, &cmd) {
-                shots.push((seq, f.dir));
+                shots.push((seq, f.dirs[0]));
             }
             if seq % 30 == 0 {
                 let t = trace.next().unwrap();

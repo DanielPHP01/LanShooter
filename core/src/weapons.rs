@@ -9,6 +9,9 @@ pub enum Wpn {
     Smg = 1,
     Rifle = 2,
     Sniper = 3,
+    Shotgun = 4,
+    /// Кочерга от камина: всегда с собой, патронов не просит.
+    Poker = 5,
 }
 
 pub struct Def {
@@ -38,25 +41,45 @@ pub struct Def {
     pub kick: f64,
     pub range: f64,
     pub reward: i32,
+    /// Сколько дробин в выстреле и как широко они расходятся.
+    pub pellets: usize,
+    pub cone: f64,
+    /// Ближний бой: докуда достаёт удар, м. 0 — это огнестрел.
+    pub reach: f64,
 }
+const BASE: Def = Def {
+    id: "", name: "", short: "", price: 0, dmg: 0.0, head: 1.0, legs: 1.0, rate: 1.0, auto: false, mag: 0, res: 0, reload: 1.0, base: 0.0,
+    scoped: None, mv: 0.0, jump: 0.0, per: 0.0, max: 0.0, recover: 1.0, speed: 1.0, pen: 0.5, kick: 0.0, range: 1.0, reward: 300, pellets: 1,
+    cone: 0.0, reach: 0.0,
+};
 
-pub static DEFS: [Def; 4] = [
+pub static DEFS: [Def; 6] = [
     Def { id: "pistol", name: "Пистолет «Шмель»", short: "«Шмель»", price: 0, dmg: 27.0, head: 4.0, legs: 0.75, rate: 0.17, auto: false,
         mag: 12, res: 48, reload: 2.0, base: 0.006, scoped: None, mv: 0.035, jump: 0.12, per: 0.014, max: 0.06, recover: 0.12,
-        speed: 1.0, pen: 0.5, kick: 0.012, range: 0.88, reward: 300 },
+        speed: 1.0, pen: 0.5, kick: 0.012, range: 0.88, reward: 300, ..BASE },
     Def { id: "smg", name: "ПП «Оса»", short: "«Оса»", price: 1250, dmg: 23.0, head: 3.5, legs: 0.75, rate: 0.075, auto: true,
         mag: 30, res: 120, reload: 2.3, base: 0.011, scoped: None, mv: 0.025, jump: 0.12, per: 0.006, max: 0.065, recover: 0.16,
-        speed: 0.98, pen: 0.55, kick: 0.006, range: 0.8, reward: 500 },
+        speed: 0.98, pen: 0.55, kick: 0.006, range: 0.8, reward: 500, ..BASE },
     Def { id: "rifle", name: "Винтовка «Буран»", short: "«Буран»", price: 2700, dmg: 35.0, head: 4.0, legs: 0.75, rate: 0.1, auto: true,
         mag: 30, res: 90, reload: 2.5, base: 0.004, scoped: None, mv: 0.07, jump: 0.16, per: 0.0085, max: 0.085, recover: 0.17,
-        speed: 0.9, pen: 0.75, kick: 0.009, range: 0.97, reward: 300 },
+        speed: 0.9, pen: 0.75, kick: 0.009, range: 0.97, reward: 300, ..BASE },
     Def { id: "sniper", name: "Снайперская «Сокол»", short: "«Сокол»", price: 4200, dmg: 115.0, head: 4.0, legs: 0.75, rate: 1.4, auto: false,
         mag: 5, res: 20, reload: 3.4, base: 0.07, scoped: Some(0.0007), mv: 0.14, jump: 0.25, per: 0.0, max: 0.0, recover: 1.0,
-        speed: 0.84, pen: 0.95, kick: 0.03, range: 0.99, reward: 150 },
+        speed: 0.84, pen: 0.95, kick: 0.03, range: 0.99, reward: 150, ..BASE },
+    Def { id: "shotgun", name: "Дробовик «Кувалда»", short: "«Кувалда»", price: 1700, dmg: 15.0, head: 2.0, legs: 0.75, rate: 0.85, auto: false,
+        mag: 7, res: 28, reload: 2.8, base: 0.012, mv: 0.015, jump: 0.05, recover: 0.5, speed: 0.95, pen: 0.5, kick: 0.028, range: 0.55,
+        reward: 600, pellets: 9, cone: 0.055, ..BASE },
+    Def { id: "poker", name: "Кочерга", short: "кочерга", dmg: 50.0, head: 1.6, legs: 0.8, rate: 0.55, speed: 1.06, pen: 0.85, reward: 900,
+        reach: 2.0, ..BASE },
 ];
-pub const ALL_WPN: [Wpn; 4] = [Wpn::Pistol, Wpn::Smg, Wpn::Rifle, Wpn::Sniper];
+pub const ALL_WPN: [Wpn; 6] = [Wpn::Pistol, Wpn::Smg, Wpn::Rifle, Wpn::Sniper, Wpn::Shotgun, Wpn::Poker];
 pub const ARMOR_PRICE: i32 = 650;
 pub const AMMO_PRICE: i32 = 100;
+pub const FRAG_PRICE: i32 = 300;
+pub const SMOKE_PRICE: i32 = 300;
+pub const KIT_PRICE: i32 = 400;
+pub const MAX_FRAG: i32 = 2;
+pub const MAX_SMOKE: i32 = 1;
 
 impl Wpn {
     pub fn def(self) -> &'static Def {
@@ -76,6 +99,8 @@ pub enum Slot {
     P,
     /// Пистолет.
     S,
+    /// Кочерга.
+    K,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Ammo {
@@ -104,30 +129,37 @@ pub struct Inventory {
     pub sc: bool,
     pub fh: bool,
     pub ah: bool,
+    pub frag: i32,
+    pub smoke: i32,
+    /// Набор для разминирования.
+    pub kit: bool,
 }
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { cur: Slot::S, p: None, s: Some(Ammo::full(Wpn::Pistol)), cd: 0.0, rl: 0.0, sa: 0.0, sc: false, fh: false, ah: false }
+        Inventory { cur: Slot::S, p: None, s: Some(Ammo::full(Wpn::Pistol)), cd: 0.0, rl: 0.0, sa: 0.0, sc: false, fh: false, ah: false, frag: 0, smoke: 0, kit: false }
     }
 }
 impl Inventory {
-    pub fn slot(&self, s: Slot) -> &Option<Ammo> {
-        match s {
-            Slot::P => &self.p,
-            Slot::S => &self.s,
-        }
-    }
-    pub fn slot_mut(&mut self, s: Slot) -> &mut Option<Ammo> {
-        match s {
-            Slot::P => &mut self.p,
-            Slot::S => &mut self.s,
-        }
-    }
+    /// Патроны того, что в руках; у кочерги их нет.
     pub fn ammo(&self) -> Option<Ammo> {
-        *self.slot(self.cur)
+        match self.cur {
+            Slot::P => self.p,
+            Slot::S => self.s,
+            Slot::K => None,
+        }
+    }
+    fn set_ammo(&mut self, a: Ammo) {
+        match self.cur {
+            Slot::P => self.p = Some(a),
+            Slot::S => self.s = Some(a),
+            Slot::K => {}
+        }
     }
     pub fn wpn(&self) -> Wpn {
-        self.ammo().map_or(Wpn::Pistol, |a| a.id)
+        match self.cur {
+            Slot::K => Wpn::Poker,
+            _ => self.ammo().map_or(Wpn::Pistol, |a| a.id),
+        }
     }
     pub fn def(&self) -> &'static Def {
         self.wpn().def()
@@ -195,10 +227,11 @@ pub fn current_spread(inv: &Inventory, b: &Body) -> f64 {
     s
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Fire {
     pub wpn: Wpn,
-    pub dir: [f64; 3],
+    /// Куда полетела каждая дробина; у обычного оружия она одна.
+    pub dirs: Vec<[f64; 3]>,
 }
 
 /// Шаг оружия для одной команды ввода.
@@ -215,6 +248,9 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
     if k & key::W2 != 0 && inv.cur != Slot::S && inv.s.is_some() {
         want = Some(Slot::S);
     }
+    if k & key::W3 != 0 && inv.cur != Slot::K {
+        want = Some(Slot::K);
+    }
     if let Some(s) = want {
         inv.cur = s;
         inv.rl = 0.0;
@@ -224,6 +260,14 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
     }
     let def = inv.def();
     let fire = k & key::FIRE != 0;
+    if inv.cur == Slot::K {
+        let hit = fire && !p.frozen && inv.cd <= 0.0;
+        if hit {
+            inv.cd = def.rate;
+        }
+        (inv.fh, inv.ah) = (fire, k & key::ALT != 0);
+        return hit.then(|| Fire { wpn: Wpn::Poker, dirs: vec![aim_dir(cmd.yaw, cmd.pitch)] });
+    }
     let Some(mut w) = inv.ammo() else {
         inv.fh = fire;
         return None;
@@ -259,8 +303,9 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
         } else {
             w.mag -= 1;
             inv.cd = def.rate;
-            let dir = spread_dir(cmd.yaw, cmd.pitch, current_spread(inv, &p.body), p.id, cmd.seq, 0);
-            shot = Some(Fire { wpn: w.id, dir });
+            let spread = current_spread(inv, &p.body) + def.cone;
+            let dirs = (0..def.pellets as u32).map(|i| spread_dir(cmd.yaw, cmd.pitch, spread, p.id, cmd.seq, i * 2)).collect();
+            shot = Some(Fire { wpn: w.id, dirs });
             inv.sa = def.max.min(inv.sa + def.per);
             if def.scoped.is_some() {
                 inv.sc = false;
@@ -270,8 +315,7 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
             }
         }
     }
-    let cur = inv.cur;
-    *inv.slot_mut(cur) = Some(w);
+    inv.set_ammo(w);
     inv.fh = fire;
     shot
 }

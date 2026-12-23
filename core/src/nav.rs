@@ -188,6 +188,9 @@ impl Nav {
         best
     }
     /// Ближайший узел к точке (на том же этаже).
+    pub fn at(&self, i: u32) -> [f64; 3] {
+        self.nodes[i as usize].p
+    }
     pub fn nearest(&self, p: [f64; 3]) -> Option<u32> {
         self.find(p, false)
     }

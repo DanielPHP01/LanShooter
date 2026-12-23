@@ -2,10 +2,12 @@
 use crate::actor::{Actor, Kit, Seen, ViewModel};
 use crate::audio::Sfx;
 use crate::fx::Fx;
-use crate::gfx::{Gfx, Sprites};
+use crate::gfx::{Gfx, Kind, Sprites};
 use crate::hud::{buy_list, esc, Hud, Row, View};
 use crate::m4::Camera;
+use crate::m4;
 use crate::models::Models;
+use crate::overlay::{self, Mate, Radar};
 use crate::sys::*;
 use osobnyak_core::json::{quote, Json};
 use osobnyak_core::map::{mansion, Map};
@@ -60,6 +62,16 @@ struct Snap1 {
 struct Snap {
     t: f64,
     pl: Vec<Snap1>,
+    /// Гранаты в полёте: номер, дымовая ли, место.
+    nades: Vec<(i32, bool, P3)>,
+}
+/// Заряд налётчиков, каким его видит клиент.
+#[derive(Clone, Copy, PartialEq)]
+enum Charge {
+    None,
+    Carried(i32),
+    Dropped(P3),
+    Planted(P3),
 }
 
 pub struct App {
@@ -72,11 +84,14 @@ pub struct App {
     sfx: Sfx,
     hud: Hud,
     vm: ViewModel,
+    radar: Radar,
     sprites: Sprites,
     set: Settings,
     test: bool,
     size: (f64, f64),
     scale: f64,
+    /// Сколько двухсекундных замеров подряд без тормозов и сколько нужно, чтобы вернуть чёткость.
+    calm: (i32, i32),
 
     // состояние с сервера
     pub playing: bool,
@@ -96,6 +111,18 @@ pub struct App {
     roster: Vec<Row>,
     team_names: [String; 2],
     snaps: VecDeque<Snap>,
+    charge: Charge,
+    /// Сколько тикать заряду (на момент phase_at).
+    fuse: f64,
+    beep_t: f64,
+    using: f64,
+    can_use: bool,
+    admin: bool,
+    typing: bool,
+    /// Откуда попали по нам: место и сколько ещё показывать.
+    hurts: Vec<([f64; 2], f64)>,
+    shake: f64,
+    nades: Vec<(i32, bool, P3)>,
     /// Время сервера минус местное, мс.
     offset: Option<f64>,
 
@@ -114,6 +141,8 @@ pub struct App {
     mouse: [bool; 3],
     impulse: u32,
     locked: bool,
+    /// Браузер отказался захватить мышь.
+    refused: bool,
     debug_keys: u32,
     mouse_d: [f64; 2],
 
@@ -159,6 +188,7 @@ impl App {
                 log(&format!("{name}.glb не читается"));
             }
         }
+        models.build_props();
         let gfx = Gfx::new(&map, &geom, &colors, &models);
         let (params, saved) = (cfg.get("params"), cfg.get("saved"));
         let text = |j: &Json, or: &str| if j.str().is_empty() { or.to_string() } else { j.str().to_string() };
@@ -172,12 +202,14 @@ impl App {
         };
         let light = Lighter::new(&map);
         let mut app = App {
-            kit: Kit::new(&models), gfx, light, world, map, fx: Fx::default(), sfx: Sfx::default(), hud: Hud::default(), vm: ViewModel::default(),
-            sprites: Sprites::default(), scale: set.scale(), set, test: !matches!(params.get("test"), Json::Null), size: (1.0, 1.0), playing: false, my_id: 0, team: 0,
+            kit: Kit::new(&models), gfx, light, world, fx: Fx::default(), sfx: Sfx::default(), hud: Hud::default(), vm: ViewModel::default(),
+            radar: Radar::new(&map), charge: Charge::None, fuse: 0.0, beep_t: 0.0, using: 0.0, can_use: false, admin: false, typing: false,
+            hurts: vec![], shake: 0.0, nades: vec![],
+            sprites: Sprites::default(), scale: set.scale(), calm: (0, 0), set, test: !matches!(params.get("test"), Json::Null), size: (1.0, 1.0), playing: false, my_id: 0, team: 0,
             me: Sim { id: 0, body: Body::new(0.0, 0.0, -42.0, PI), inv: Inventory::default(), frozen: true }, alive: false, hp: 100, armor: 0,
-            money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![],
+            money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![], map,
             team_names: ["Налётчики".into(), "Охрана".into()], snaps: VecDeque::new(), offset: None, pending: vec![], seq: 0, acc: 0.0,
-            prev: [0.0; 3], smooth: [0.0; 3], eye: 1.62, yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false,
+            prev: [0.0; 3], smooth: [0.0; 3], eye: 1.62, yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false,
             debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: 1.0, step_t: 0.0,
             was_reload: false, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
         };
@@ -214,6 +246,8 @@ impl App {
     pub fn ui(&mut self, ev: &str) {
         if let Some((k, v)) = ev.split_once('=') {
             match k {
+                "say" => return self.end_say(v),
+                "size" | "diff" => return net_send(&format!("{{\"t\":\"host\",\"{k}\":{}}}", v.parse().unwrap_or(1u8))),
                 "name" => self.set.name = v.trim().chars().take(16).collect(),
                 "quality" => {
                     self.set.quality = v.into();
@@ -245,6 +279,10 @@ impl App {
                 self.lock();
             }
             "buy" => self.buy(arg),
+            "restart" => {
+                net_send("{\"t\":\"host\",\"restart\":1}");
+                self.lock();
+            }
             "canvas" if self.playing && !self.locked => self.lock(),
             _ => {}
         }
@@ -260,14 +298,20 @@ impl App {
         if self.test {
             self.hud.class("pause", "hidden", true);
         }
+        self.refused = false;
         mouse_lock(true);
     }
     pub fn lock_changed(&mut self, on: bool) {
         self.locked = on;
+        self.refused = !on;
         if self.playing {
             self.hud.class("pause", "hidden", on || self.test);
         }
         if !on {
+            // Esc при захваченной мыши браузер забирает себе: чат надо закрыть самим
+            if self.typing {
+                self.end_say("");
+            }
             self.release();
         }
     }
@@ -276,7 +320,7 @@ impl App {
         self.mouse = [false; 3];
     }
     fn active(&self) -> bool {
-        self.playing && (self.locked || self.test)
+        self.playing && !self.typing && (self.locked || self.test)
     }
 
     // ---------- ввод ----------
@@ -286,36 +330,69 @@ impl App {
             self.keys.retain(|k| k != code);
             return false;
         }
+        if self.typing {
+            // клавиша дошла сюда мимо поля чата: оно потеряло фокус
+            self.end_say("");
+        }
+        if code == "Escape" && self.playing && !self.locked && !self.typing {
+            // мышь не захвачена, сам браузер паузу не вызовет
+            self.release();
+            self.hud.class("pause", "hidden", false);
+        }
         if !self.playing || (!self.active() && code != "Tab") {
             return false;
         }
+        let digit = code.strip_prefix("Digit").and_then(|d| d.parse::<usize>().ok()).and_then(|d| d.checked_sub(1));
         if !repeat {
             match code {
                 "KeyB" => self.toggle_buy(),
-                "Digit1" | "Digit2" | "Digit3" | "Digit4" | "Digit5" if self.hud.buy_open => {
-                    let n = code.as_bytes()[5] - b'1';
-                    if let Some(i) = buy_list().get(n as usize) {
+                _ if digit.is_some() && self.hud.buy_open => {
+                    if let Some(i) = digit.and_then(|n| buy_list(self.team).into_iter().nth(n)) {
                         self.buy(i.id);
                     }
+                    return true;
                 }
                 "Digit1" => self.impulse |= key::W1,
                 "Digit2" => self.impulse |= key::W2,
-                "KeyQ" => self.switch(),
+                "Digit3" => self.impulse |= key::W3,
+                "KeyQ" => self.impulse |= if self.me.inv.cur == Slot::P { key::W2 } else { key::W1 },
+                "Enter" | "NumpadEnter" | "KeyY" => {
+                    self.release();
+                    self.typing = true;
+                    self.hud.class("say", "hidden", false);
+                    ui_focus("say", true);
+                    return true;
+                }
                 _ => {}
             }
             if !self.keys.iter().any(|k| k == code) {
                 self.keys.push(code.into());
             }
+            // короткое нажатие между двумя кадрами не должно пропасть
+            self.impulse |= bit(code) & (key::JUMP | key::RELOAD | key::FRAG | key::SMOKE);
         }
-        bit(code) != 0 || matches!(code, "Tab" | "KeyB" | "KeyQ" | "Digit1" | "Digit2" | "Digit3" | "Digit4" | "Digit5")
+        bit(code) != 0 || digit.is_some() || matches!(code, "Tab" | "KeyB" | "KeyQ")
     }
-    fn switch(&mut self) {
-        self.impulse |= if self.me.inv.cur == Slot::P { key::W2 } else { key::W1 };
-    }
-    pub fn wheel(&mut self) {
-        if self.active() {
-            self.switch();
+    fn end_say(&mut self, text: &str) {
+        self.typing = false;
+        self.hud.class("say", "hidden", true);
+        ui_focus("say", false);
+        if !text.trim().is_empty() {
+            net_send(&format!("{{\"t\":\"say\",\"m\":{}}}", quote(text)));
         }
+    }
+    /// Колесо перебирает то, что есть: основное, пистолет, кочерга.
+    pub fn wheel(&mut self, down: bool) {
+        if !self.active() {
+            return;
+        }
+        let inv = &self.me.inv;
+        let mut l = vec![(Slot::S, key::W2), (Slot::K, key::W3)];
+        if inv.p.is_some() {
+            l.insert(0, (Slot::P, key::W1));
+        }
+        let i = l.iter().position(|s| s.0 == inv.cur).unwrap_or(0) + if down { 1 } else { l.len() - 1 };
+        self.impulse |= l[i % l.len()].1;
     }
     pub fn mouse_move(&mut self, dx: f64, dy: f64) {
         // некоторые браузеры при захвате мыши присылают один огромный скачок
@@ -329,10 +406,16 @@ impl App {
         self.mouse_d[1] += dy;
     }
     pub fn mouse_button(&mut self, b: usize, down: bool) {
+        if down && self.typing {
+            self.end_say("");
+        }
         if b > 2 || (down && !self.active()) {
             return;
         }
         self.mouse[b] = down;
+        if down && self.alive {
+            self.impulse |= [key::FIRE, 0, key::ALT][b];
+        }
         if down && b == 0 && !self.alive {
             self.next_spec();
         }
@@ -343,7 +426,7 @@ impl App {
             return;
         }
         let on = !self.hud.buy_open;
-        self.hud.toggle_buy(on, self.money);
+        self.hud.toggle_buy(on, self.money, self.team);
     }
     fn buy(&mut self, item: &str) {
         net_send(&format!("{{\"t\":\"b\",\"i\":{}}}", quote(item)));
@@ -370,7 +453,11 @@ impl App {
         self.snaps.clear();
         self.pending.clear();
         self.release();
-        self.hud.toggle_buy(false, 0);
+        self.charge = Charge::None;
+        self.fx.clouds.clear();
+        self.hud.class("say", "hidden", true);
+        ov_clear();
+        self.hud.toggle_buy(false, 0, 0);
         self.hud.class("hud", "hidden", true);
         self.hud.class("pause", "hidden", true);
         self.hud.class("menu", "hidden", false);
@@ -391,14 +478,25 @@ impl App {
                 self.hud.class("menu", "hidden", true);
                 self.hud.class("hud", "hidden", false);
                 self.hud.text("menuMsg", "");
-                let goal = ["Задача: уничтожить охрану особняка", "Задача: удержать особняк до конца раунда"][self.team];
-                self.hud.center(&format!("Вы за команду «{}»<small>{goal}</small>", esc(&self.team_names[self.team])), 4.0);
+                if self.refused {
+                    self.hud.class("pause", "hidden", false);
+                }
+                let text = self.goal_text("Вы за команду");
+                self.hud.center(&text, 5.0);
             }
             "full" => self.hud.text("menuMsg", "Сервер заполнен: 10 живых игроков уже в игре."),
             _ => {}
         }
     }
+    fn goal_text(&self, head: &str) -> String {
+        let goal = ["Заложите заряд в библиотеке (А) или на кухне (Б) либо уничтожьте охрану", "Не дайте взорвать заряд: библиотека (А) и кухня (Б)"][self.team];
+        format!("{head} «{}»<small>{goal}</small>", esc(&self.team_names[self.team]))
+    }
     fn on_roster(&mut self, m: &Json) {
+        self.admin = m.get("ad").int() == self.my_id;
+        self.hud.class("host", "hidden", !self.admin);
+        self.hud.value("inSize", &m.get("size").int().to_string());
+        self.hud.value("inDiff", &m.get("diff").int().to_string());
         self.roster = m.get("l").arr().iter().map(|a| Row {
             id: a.at(0).int(), name: a.at(1).str().into(), team: (a.at(2).int() == 1) as usize, bot: a.at(3).truthy(), kills: a.at(4).int(),
             deaths: a.at(5).int(), ping: a.at(6).int(), alive: a.at(7).truthy(), money: a.at(8).int(),
@@ -425,7 +523,18 @@ impl App {
             let n = |i: usize| a.at(i).num();
             Snap1 { id: a.at(0).int(), p: [n(1), n(2), n(3)], yaw: n(4), pitch: n(5), flags: a.at(6).int(), wpn: a.at(7).int(), team: (a.at(8).int() == 1) as usize }
         }).collect();
-        self.snaps.push_back(Snap { t: s.get("st").num(), pl });
+        let p3 = |a: &Json, i: usize| [a.at(i).num(), a.at(i + 1).num(), a.at(i + 2).num()];
+        let nades = s.get("nd").arr().iter().map(|a| (a.at(0).int(), a.at(1).truthy(), p3(a, 2))).collect();
+        self.snaps.push_back(Snap { t: s.get("st").num(), pl, nades });
+        self.fx.clouds = s.get("sm").arr().iter().map(|a| (p3(a, 0), a.at(3).num())).collect();
+        let ch = s.get("ch");
+        self.charge = match ch.at(0).int() {
+            1 => Charge::Carried(ch.at(1).int()),
+            2 => Charge::Dropped(p3(ch, 2)),
+            3 => Charge::Planted(p3(ch, 2)),
+            _ => Charge::None,
+        };
+        self.fuse = ch.at(6).num();
         if self.snaps.len() > 40 {
             self.snaps.pop_front();
         }
@@ -444,6 +553,8 @@ impl App {
         self.alive = m.get("al").truthy();
         (self.hp, self.armor, self.money) = (m.get("hp").int(), m.get("ar").int(), m.get("m").int());
         self.can_buy = m.get("bz").truthy();
+        self.using = m.get("u").num();
+        self.can_use = m.get("cu").truthy();
         self.me.frozen = m.get("fz").truthy();
         let old = [self.me.body.x, self.me.body.y, self.me.body.z];
         let v = m.get("b");
@@ -491,19 +602,28 @@ impl App {
             "shot" => {
                 let id = e.get("id").int();
                 let Some(w) = Wpn::from_code(e.get("w").int()).filter(|_| id != self.my_id) else { return };
-                let (o, to) = (p3(e.get("o")), p3(e.get("x")));
+                let o = p3(e.get("o"));
+                let melee = w.def().reach > 0.0;
                 let mut from = [o[0], o[1] - 0.15, o[2]];
                 let hidden = id == self.spec && !self.alive;
                 if let (Some(a), Some(s)) = (self.actors.iter_mut().find(|a| a.id == id), self.seen.iter().find(|s| s.id == id)) {
-                    if !hidden {
+                    if !hidden && !melee {
                         a.muzzle();
                         from = a.muzzle_at(s);
                     }
                 }
-                self.fx.tracer(from, to, 0.8);
-                if !e.get("n").arr().is_empty() {
-                    self.impact(to, p3(e.get("n")), 4);
-                    self.sfx.impact([to[0], to[2]]);
+                // по одному концу на каждую дробину; если дальше идёт нормаль — попали в стену
+                for (n, x) in e.get("x").arr().iter().enumerate() {
+                    let to = p3(x);
+                    if !melee {
+                        self.fx.tracer(from, to, 0.8);
+                    }
+                    if x.arr().len() > 3 {
+                        self.impact(to, [x.at(3).num(), x.at(4).num(), x.at(5).num()], if n == 0 { 4 } else { 1 });
+                        if n == 0 {
+                            self.sfx.impact([to[0], to[2]]);
+                        }
+                    }
                 }
                 self.sfx.shot(w, Some([o[0], o[2]]));
             }
@@ -516,8 +636,12 @@ impl App {
                 if v == self.my_id {
                     self.hud.hurt();
                     self.sfx.hurt();
+                    if self.hurts.len() > 5 {
+                        self.hurts.remove(0);
+                    }
+                    self.hurts.push(([e.get("ax").num(), e.get("az").num()], 1.4));
                 }
-                if e.get("a").int() == self.my_id {
+                if e.get("a").int() == self.my_id && v != self.my_id {
                     self.hud.hit(head);
                     self.sfx.hit_mark(head);
                 }
@@ -528,25 +652,84 @@ impl App {
                 let (kn, vn) = ((kn.0.to_string(), kn.1), (vn.0.to_string(), vn.1));
                 let killer = (k != v && k != 0).then_some((kn.0.as_str(), kn.1));
                 let mine = k == self.my_id || v == self.my_id;
-                self.hud.kill(killer, (&vn.0, vn.1), Wpn::from_code(e.get("w").int()), hs, mine);
+                self.hud.kill(killer, (&vn.0, vn.1), e.get("w").int(), hs, mine);
                 if v == self.my_id {
-                    let text = format!(
-                        "Вас убил {}{}<small>Ждите следующего раунда. ЛКМ — смена наблюдаемого</small>", esc(&kn.0), if hs { " — в голову" } else { "" }
-                    );
-                    self.hud.center(&text, 4.0);
+                    let who = match killer {
+                        Some((n, _)) => format!("Вас убил {}{}", esc(n), if hs { " — в голову" } else { "" }),
+                        None => "Вы погибли от взрыва".into(),
+                    };
+                    self.hud.center(&format!("{who}<small>Ждите следующего раунда. ЛКМ — смена наблюдаемого</small>"), 4.0);
                 } else if k == self.my_id {
                     self.sfx.kill();
                 }
             }
+            "throw" => {
+                let id = e.get("id").int();
+                let at = self.seen.iter().find(|s| s.id == id).map(|s| [s.p[0], s.p[2]]);
+                self.sfx.throw(if id == self.my_id { None } else { at });
+                if id == self.my_id {
+                    self.vm.dip();
+                }
+            }
+            "boom" => {
+                let (p, r) = (p3(e.get("p")), e.get("r").num());
+                self.fx.boom(p, r);
+                self.sfx.boom([p[0], p[2]], r > 10.0);
+                let d = hypot3(p[0] - self.fx.cam[0], p[1] - self.fx.cam[1], p[2] - self.fx.cam[2]);
+                self.shake = self.shake.max((1.0 - d / (r * 3.5)).max(0.0));
+            }
+            "puff" => {
+                let p = p3(e.get("p"));
+                self.sfx.puff([p[0], p[2]]);
+            }
+            "use" => {
+                let p = p3(e.get("p"));
+                self.sfx.work([p[0], p[2]]);
+            }
+            "plant" => {
+                let site = &self.map.sites[(e.get("s").int() == 1) as usize];
+                let todo = ["Не подпускайте охрану к заряду", "Найдите заряд и держите E, чтобы обезвредить"][self.team];
+                self.hud.center(&format!("Заряд заложен {} ({})<small>{todo}</small>", site.at, site.letter), 4.0);
+                self.sfx.alarm();
+            }
+            "defuse" => {
+                let name = self.row(e.get("id").int()).0.to_string();
+                self.hud.note(&format!("{name} обезвредил заряд"));
+            }
+            "took" if self.team == 0 => {
+                let id = e.get("id").int();
+                let name = self.row(id).0.to_string();
+                self.hud.note(&if id == self.my_id { "Заряд у вас".into() } else { format!("{name} подобрал заряд") });
+            }
+            "say" => {
+                let (name, team) = self.row(e.get("id").int());
+                let name = name.to_string();
+                self.hud.say(&name, team, e.get("m").str());
+            }
             "round" => {
-                self.hud.center(&format!("Раунд {}<small>Закупка: B. Пять секунд на подготовку</small>", e.get("n").int()), 3.5);
+                // уцелевших тоже переставили на базу: пусть и они повернутся к карте (см. reconcile)
+                self.alive = false;
+                if e.get("swap").truthy() {
+                    // список игроков мог прийти и раньше, и позже: сторону берём из этого же снимка
+                    if let Some(p) = self.snaps.back().and_then(|s| s.pl.iter().find(|p| p.id == self.my_id)) {
+                        self.team = p.team;
+                    }
+                    let text = self.goal_text("Смена сторон: теперь вы");
+                    self.hud.center(&text, 5.0);
+                } else {
+                    let carry = if self.charge == Charge::Carried(self.my_id) { "Заряд у вас. " } else { "" };
+                    self.hud.center(&format!("Раунд {}<small>{carry}Закупка: B. Пять секунд на подготовку</small>", e.get("n").int()), 3.5);
+                }
                 self.sfx.round(true);
                 self.fx.clear_decals();
             }
             "go" => self.hud.center("Вперёд!", 1.5),
             "end" => {
                 let sc = e.get("sc");
-                let why = esc(e.get("reason").str());
+                let mut why = esc(e.get("reason").str());
+                if !e.get("mvp").str().is_empty() {
+                    let _ = write!(why, "; лучший — {}, урон {}", esc(e.get("mvp").str()), e.get("md").int());
+                }
                 let text = match usize::try_from(e.get("w").int()) {
                     Ok(w @ 0..=1) => format!(
                         "<span class=\"c{w}\">Победа: {}</span><small>{why}. Счёт {} : {}</small>", esc(&self.team_names[w]), sc.at(0).int(), sc.at(1).int()
@@ -612,15 +795,20 @@ impl App {
     }
     /// Свой выстрел показываем сразу, не дожидаясь сервера.
     fn on_fire(&mut self, shot: Fire) {
-        let (o, d) = (self.me.body.eye(), shot.dir);
-        let hit = self.world.raycast(o, d, 160.0);
-        let t = hit.map_or(160.0, |h| h.t);
-        let end: P3 = std::array::from_fn(|k| o[k] + d[k] * t);
+        let o = self.me.body.eye();
         let (s, c) = self.yaw.sin_cos();
-        let from = [o[0] + d[0] * 0.6 + c * 0.12, o[1] - 0.1 + d[1] * 0.6, o[2] + d[2] * 0.6 - s * 0.12];
-        self.fx.tracer(from, end, 0.6);
-        if let Some(h) = hit {
-            self.impact(end, h.n, 5);
+        let reach = shot.wpn.def().reach;
+        for d in &shot.dirs {
+            let max = if reach > 0.0 { reach } else { 160.0 };
+            let hit = self.world.raycast(o, *d, max);
+            let t = hit.map_or(max, |h| h.t);
+            let end: P3 = std::array::from_fn(|k| o[k] + d[k] * t);
+            if reach == 0.0 {
+                self.fx.tracer([o[0] + d[0] * 0.6 + c * 0.12, o[1] - 0.1 + d[1] * 0.6, o[2] + d[2] * 0.6 - s * 0.12], end, 0.6);
+            }
+            if let Some(h) = hit {
+                self.impact(end, h.n, if shot.dirs.len() > 1 { 1 } else { 5 });
+            }
         }
         self.sfx.shot(shot.wpn, None);
         self.vm.fire(shot.wpn);
@@ -651,8 +839,12 @@ impl App {
             Seen {
                 id: q.id, p: std::array::from_fn(|k| p.p[k] + (q.p[k] - p.p[k]) * f), yaw: p.yaw + wrap(q.yaw - p.yaw) * f,
                 pitch: p.pitch + (q.pitch - p.pitch) * f, alive: q.flags & 1 != 0, crouch: q.flags & 2 != 0, ground: q.flags & 4 != 0,
-                wpn: q.wpn, team: q.team, speed: if span > 0.0 { hypot2(q.p[0] - p.p[0], q.p[2] - p.p[2]) / span * 1000.0 } else { 0.0 },
+                carry: q.flags & 64 != 0, using: q.flags & 32 != 0, wpn: q.wpn, team: q.team, speed: if span > 0.0 { hypot2(q.p[0] - p.p[0], q.p[2] - p.p[2]) / span * 1000.0 } else { 0.0 },
             }
+        }).collect();
+        self.nades = b.nades.iter().map(|n| {
+            let p = a.nades.iter().find(|m| m.0 == n.0).unwrap_or(n);
+            (n.0, n.1, std::array::from_fn(|k| p.2[k] + (n.2[k] - p.2[k]) * f))
         }).collect();
         let seen = &self.seen;
         self.actors.retain(|a| seen.iter().any(|s| s.id == a.id));
@@ -689,7 +881,9 @@ impl App {
             let mut p: P3 = std::array::from_fn(|k| self.prev[k] + (new[k] - self.prev[k]) * f + self.smooth[k]);
             p[1] += self.eye;
             let fov = if self.scoped() { FOV_SCOPE } else { FOV };
-            return (Camera::new(p, self.yaw, self.pitch, fov, aspect), String::new());
+            // тряска от взрыва: быстро гаснет
+            let (sx, sy) = ((t * 0.071).sin() * self.shake * 0.05, (t * 0.093).sin() * self.shake * 0.05);
+            return (Camera::new(p, self.yaw + sx, self.pitch + sy, fov, aspect), String::new());
         }
         let find = |a: &App| a.seen.iter().find(|s| s.id == a.spec && s.alive).copied();
         if find(self).is_none() {
@@ -714,8 +908,18 @@ impl App {
         if self.fps.0 >= 2.0 {
             let avg = self.fps.0 / self.fps.1 as f64;
             self.hud.text("fps", &format!("{} к/с · {}%", (1.0 / avg).round(), (self.scale * 100.0).round()));
-            if self.set.quality == "auto" && avg > 0.021 {
-                self.scale = (self.scale - 0.125).max(0.5);
+            if self.set.quality == "auto" {
+                // тормозит — картинка грубее; давно не тормозит — пробуем вернуть, но с каждым разом осторожнее
+                if avg > 0.021 && self.scale > 0.5 {
+                    self.scale = (self.scale - 0.125).max(0.5);
+                    self.calm = (0, (self.calm.1 * 2).clamp(4, 64));
+                } else if avg < 0.018 && self.scale < self.set.scale() {
+                    self.calm.0 += 1;
+                    if self.calm.0 >= self.calm.1 {
+                        self.scale = (self.scale + 0.125).min(self.set.scale());
+                        self.calm.0 = 0;
+                    }
+                }
             }
             self.fps = (0.0, 0);
         }
@@ -734,6 +938,9 @@ impl App {
             self.steps(dt, t);
         }
         self.interpolate(t);
+        self.shake *= (-dt * 5.0).exp();
+        self.hurts.iter_mut().for_each(|h| h.1 -= dt);
+        self.hurts.retain(|h| h.1 > 0.0);
         self.smooth = self.smooth.map(|v| v * (-dt * 12.0).exp());
         let (cam, spec_text) = self.camera(dt, t);
         self.fx.cam = cam.p;
@@ -771,10 +978,19 @@ impl App {
             }
             self.was_reload = rl;
         }
+        if let Charge::Planted(p) = self.charge {
+            // чем меньше осталось, тем чаще пищит
+            self.beep_t -= dt;
+            if self.beep_t <= 0.0 {
+                self.beep_t = 0.12 + (self.fuse - (t - self.phase_at) / 1000.0).max(0.0) / 38.0 * 0.95;
+                self.sfx.beep([p[0], p[2]]);
+            }
+        }
         self.fx.update(dt);
         self.draw(&cam, dt, t / 1000.0);
         if self.playing {
             self.draw_hud(dt, t, &spec_text);
+            self.draw_overlay(&cam);
         }
     }
 
@@ -793,16 +1009,39 @@ impl App {
         for (a, s) in &list {
             a.draw(&mut self.gfx, &self.kit, s);
         }
+        let lay = |p: P3| self.light.level(&self.map, &self.world, [p[0], p[1] + 0.3, p[2]]);
+        if let Charge::Dropped(p) | Charge::Planted(p) = self.charge {
+            self.gfx.part(self.kit.charge, &m4::trans(p[0], p[1], p[2]), lay(p).max(0.7));
+        }
+        for (id, smoke, p) in &self.nades {
+            let spin = time * 9.0 + *id as f64;
+            let m = m4::chain(&[m4::trans(p[0], p[1], p[2]), m4::rot_x(spin), m4::rot_z(spin * 0.7)]);
+            self.gfx.part(self.kit.nades[*smoke as usize], &m, 0.9);
+        }
         for (a, s) in &list {
             a.shadow(s, self.world.floor_at(s.p[0], s.p[2], s.p[1] + 0.1), &mut self.sprites);
+        }
+        for s in &self.map.sites {
+            // место для заряда обведено полосой на полу
+            let z = &s.zone;
+            let (cx, cz, hx, hz) = ((z.x0 + z.x1) / 2.0, (z.z0 + z.z1) / 2.0, (z.x1 - z.x0) / 2.0, (z.z1 - z.z0) / 2.0);
+            for (x, zz, u, v) in [(cx, z.z0, hx, 0.05), (cx, z.z1, hx, 0.05), (z.x0, cz, 0.05, hz), (z.x1, cz, 0.05, hz)] {
+                self.sprites.quad([x, 0.012, zz], [u, 0.0, 0.0], [0.0, 0.0, v], [0.95, 0.62, 0.15, 0.55], Kind::Flat);
+            }
         }
         self.fx.draw_decals(&mut self.sprites);
         self.gfx.sprites(&cam.vp, &mut self.sprites, true);
         self.gfx.water(cam, time);
+        if let Charge::Planted(p) = self.charge {
+            if self.beep_t > 0.0 && (time * 1000.0 - self.phase_at) >= 0.0 && (self.beep_t * 6.0) as i32 % 2 == 1 {
+                self.sprites.billboard(cam, [p[0], p[1] + 0.16, p[2]], 0.16, 0.0, [1.0, 0.25, 0.15, 1.0], Kind::Star);
+            }
+        }
         self.fx.draw(cam, &mut self.sprites);
         for (a, s) in &list {
             a.flash(s, cam, &mut self.sprites);
         }
+        self.fx.draw_smoke(cam, &mut self.sprites);
         self.gfx.sprites(&cam.vp, &mut self.sprites, false);
 
         if self.playing && self.alive {
@@ -820,7 +1059,18 @@ impl App {
 
     fn draw_hud(&mut self, dt: f64, t: f64, spec: &str) {
         let count = [0, 1].map(|k| self.seen.iter().filter(|s| s.alive && s.team == k).count());
+        let carry = self.alive && self.charge == Charge::Carried(self.my_id);
+        let hint = if !self.alive || self.using > 0.0 {
+            ""
+        } else if self.can_use {
+            ["Держите E — заложить заряд", "Держите E — обезвредить заряд"][self.team]
+        } else if carry && self.phase == "live" && self.phase_t > 100.0 {
+            "Заряд у вас: несите его в место А или Б"
+        } else {
+            ""
+        };
         let v = View {
+            team: self.team, carry, using: if self.alive { self.using } else { 0.0 }, hint,
             alive: self.alive, hp: self.hp, armor: self.armor, money: self.money, inv: &self.me.inv, phase: &self.phase,
             phase_t: self.phase_t - (t - self.phase_at) / 1000.0, score: self.score, count, can_buy: self.can_buy && self.alive,
             spread: if self.alive { current_spread(&self.me.inv, &self.me.body) } else { 0.0 }, scoped: self.scoped(),
@@ -829,6 +1079,36 @@ impl App {
         self.hud.text("spec", spec);
         let tab = self.keys.iter().any(|k| k == "Tab");
         self.hud.board(tab, &self.roster, self.my_id, &self.team_names, self.score);
+    }
+
+    fn draw_overlay(&mut self, cam: &Camera) {
+        ov_clear();
+        let hide = if self.alive { self.my_id } else { self.spec };
+        let mates: Vec<Mate> = self.seen.iter().filter(|s| s.alive && s.team == self.team && s.id != hide).map(|s| {
+            Mate { p: s.p, name: self.row(s.id).0, col: overlay::TEAM[s.team.min(1)], crouch: s.crouch }
+        }).collect();
+        overlay::names(cam, self.size, &mates);
+        // налётчики знают, где их заряд; охрана — только когда он заложен (по писку)
+        let charge = match self.charge {
+            Charge::Planted(p) => Some(p),
+            Charge::Dropped(p) if self.team == 0 => Some(p),
+            Charge::Carried(id) if self.team == 0 && id != self.my_id => self.seen.iter().find(|s| s.id == id).map(|s| s.p),
+            _ => None,
+        };
+        if !self.scoped() {
+            if let (Some(p), Charge::Planted(_) | Charge::Dropped(_)) = (charge, self.charge) {
+                overlay::marker(cam, self.size, [p[0], p[1] + 0.9, p[2]], "ЗАРЯД");
+            } else if self.alive && (self.phase == "freeze" || self.charge == Charge::Carried(self.my_id)) {
+                for s in &self.map.sites {
+                    let z = &s.zone;
+                    overlay::marker(cam, self.size, [(z.x0 + z.x1) / 2.0, 1.8, (z.z0 + z.z1) / 2.0], s.letter);
+                }
+            }
+        }
+        for (at, t) in &self.hurts {
+            overlay::hurt_from(cam, self.size, *at, *t);
+        }
+        self.radar.draw(&self.map, cam, &mates, charge);
     }
 
     // ---------- для автоматических проверок ----------
@@ -844,10 +1124,12 @@ impl App {
         let seen: Vec<String> = self.seen.iter().map(|s| format!("[{},{:.2},{:.2},{:.2},{},{}]", s.id, s.p[0], s.p[1], s.p[2], s.alive as u8, s.team)).collect();
         format!(
             "{{\"verts\":{},\"ms\":{:.0},\"calls\":{},\"tris\":{},\"scale\":{},\"myId\":{},\"team\":{},\"alive\":{},\"hp\":{},\"phase\":{},\"round\":{},\
-             \"score\":[{},{}],\"players\":{},\"pos\":[{},{},{}],\"look\":[{},{}],\"pending\":{},\"smooth\":{:.4},\"ping\":{ping},\"mag\":{},\"seen\":[{}]}}",
+             \"score\":[{},{}],\"players\":{},\"pos\":[{},{},{}],\"look\":[{},{}],\"pending\":{},\"smooth\":{:.4},\"ping\":{ping},\"charge\":{},\"wpn\":{},\"money\":{},\"nades\":{},\"clouds\":{},\"mag\":{},\"seen\":[{}]}}",
             self.verts, self.load_ms, self.gfx.calls, self.gfx.tris, self.scale, self.my_id, self.team, self.alive, self.hp, quote(&self.phase), self.round,
             self.score[0], self.score[1], self.seen.len(), b.x, b.y, b.z, self.yaw, self.pitch, self.pending.len(),
-            hypot3(self.smooth[0], self.smooth[1], self.smooth[2]), a.map_or(-1, |a| a.mag), seen.join(",")
+            hypot3(self.smooth[0], self.smooth[1], self.smooth[2]),
+            match self.charge { Charge::None => 0, Charge::Carried(_) => 1, Charge::Dropped(_) => 2, Charge::Planted(_) => 3 },
+            self.me.inv.wpn() as u8, self.money, self.nades.len(), self.fx.clouds.len(), a.map_or(-1, |a| a.mag), seen.join(",")
         )
     }
 }
@@ -862,6 +1144,9 @@ fn bit(code: &str) -> u32 {
         "KeyC" | "ControlLeft" | "ControlRight" => key::CROUCH,
         "ShiftLeft" | "ShiftRight" => key::WALK,
         "KeyR" => key::RELOAD,
+        "KeyE" => key::USE,
+        "KeyG" | "Digit4" => key::FRAG,
+        "KeyF" | "Digit5" => key::SMOKE,
         _ => 0,
     }
 }
@@ -870,7 +1155,12 @@ fn bit(code: &str) -> u32 {
 fn unpack_inv(j: &Json) -> Inventory {
     let ammo = |j: &Json| Some(Ammo { id: Wpn::from_id(j.at(0).str())?, mag: j.at(1).int(), res: j.at(2).int() });
     Inventory {
-        cur: if j.at(0).str() == "p" { Slot::P } else { Slot::S }, p: ammo(j.at(1)), s: ammo(j.at(2)), cd: j.at(3).num(), rl: j.at(4).num(),
+        cur: match j.at(0).str() {
+            "p" => Slot::P,
+            "k" => Slot::K,
+            _ => Slot::S,
+        },
+        frag: j.at(9).int(), smoke: j.at(10).int(), kit: j.at(11).truthy(), p: ammo(j.at(1)), s: ammo(j.at(2)), cd: j.at(3).num(), rl: j.at(4).num(),
         sa: j.at(5).num(), sc: j.at(6).truthy(), fh: j.at(7).truthy(), ah: j.at(8).truthy(),
     }
 }

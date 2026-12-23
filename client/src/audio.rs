@@ -48,12 +48,59 @@ impl Sfx {
             Wpn::Smg => (0.12, 2800.0, 700.0, 200.0, 0.7),
             Wpn::Rifle => (0.22, 2000.0, 300.0, 110.0, 1.0),
             Wpn::Sniper => (0.5, 1500.0, 120.0, 70.0, 1.3),
+            Wpn::Shotgun => (0.34, 1700.0, 200.0, 85.0, 1.25),
+            Wpn::Poker => {
+                if self.out(at, 16.0, 0.4, 0.0) {
+                    au_noise(0.0, 0.16, 500.0, 1700.0, 1.4, BAND, 0.9);
+                }
+                return;
+            }
         };
         let (range, vol) = (if w == Wpn::Sniper { 120.0 } else { 70.0 }, if at.is_some() { 0.9 } else { 0.55 });
         if self.out(at, range, vol, 1.0) {
             au_noise(0.0, dur, f0, f1, 0.7, LOW, gain);
             au_noise(0.0, dur * 0.4, 5000.0, 2000.0, 1.2, BAND, 0.5);
             au_tone(0.0, dur * 0.7, body * 2.0, body * 0.5, TRI, 0.8);
+        }
+    }
+    pub fn boom(&self, at: [f64; 2], big: bool) {
+        let (len, vol, range) = if big { (1.8, 1.0, 400.0) } else { (0.8, 1.0, 150.0) };
+        if self.out(Some(at), range, vol, 1.0) {
+            au_noise(0.0, len, 1200.0, 50.0, 0.6, LOW, 1.6);
+            au_tone(0.0, len * 0.7, 95.0, 28.0, SINE, 1.3);
+            au_noise(0.05, len * 1.3, 500.0, 90.0, 0.5, LOW, 0.6);
+        }
+    }
+    pub fn puff(&self, at: [f64; 2]) {
+        if self.out(Some(at), 35.0, 0.5, 0.0) {
+            au_noise(0.0, 1.1, 5200.0, 1300.0, 0.7, BAND, 0.6);
+        }
+    }
+    pub fn throw(&self, at: Option<[f64; 2]>) {
+        if self.out(at, 18.0, 0.35, 0.0) {
+            au_noise(0.0, 0.03, 4200.0, 3000.0, 4.0, BAND, 0.9);
+            au_noise(0.06, 0.16, 500.0, 1300.0, 1.2, BAND, 0.7);
+        }
+    }
+    /// Писк заложенного заряда.
+    pub fn beep(&self, at: [f64; 2]) {
+        if self.out(Some(at), 55.0, 0.5, 0.3) {
+            au_tone(0.0, 0.09, 1250.0, 1250.0, SQUARE, 0.35);
+        }
+    }
+    /// Возня с зарядом: закладка или обезвреживание началось.
+    pub fn work(&self, at: [f64; 2]) {
+        if self.out(Some(at), 22.0, 0.5, 0.0) {
+            for i in 0..5 {
+                au_tone(i as f64 * 0.13, 0.05, rnd(1500.0, 2100.0), 1500.0, SQUARE, 0.25);
+            }
+        }
+    }
+    pub fn alarm(&self) {
+        if self.out(None, 0.0, 0.35, 0.0) {
+            for i in 0..3 {
+                au_tone(i as f64 * 0.28, 0.2, 640.0, 880.0, SAW, 0.35);
+            }
         }
     }
     pub fn step(&self, at: Option<[f64; 2]>) {

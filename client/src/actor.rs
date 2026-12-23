@@ -19,6 +19,9 @@ pub struct Seen {
     pub wpn: i32,
     pub team: usize,
     pub speed: f64,
+    /// Несёт заряд; возится с ним.
+    pub carry: bool,
+    pub using: bool,
 }
 
 /// Номера деталей: имена ищем один раз при загрузке.
@@ -26,6 +29,8 @@ pub struct Kit {
     /// По командам: нога, корпус, голова, руки.
     body: [[Part; 4]; 2],
     guns: Vec<Part>,
+    pub charge: Part,
+    pub nades: [Part; 2],
     vm_arms: [Vec<Part>; 2],
 }
 impl Kit {
@@ -34,17 +39,23 @@ impl Kit {
         Kit {
             body: [0, 1].map(|t| ["leg", "torso", "head", "arms"].map(|p| m.get(&format!("t{t}_{p}")))),
             guns: ALL_WPN.iter().map(gun).collect(),
+            charge: m.get("charge"),
+            nades: [m.get("frag"), m.get("smoke")],
             vm_arms: [0, 1].map(|t| ALL_WPN.iter().map(|w| m.get(&format!("vm_t{t}_arms_w{}", arms_like(*w)))).collect()),
         }
     }
 }
 /// Чьи руки от первого лица подходят оружию: моделей рук четыре.
 fn arms_like(w: Wpn) -> u8 {
-    w as u8
+    match w {
+        Wpn::Shotgun => Wpn::Rifle as u8,
+        Wpn::Poker => Wpn::Pistol as u8,
+        _ => w as u8,
+    }
 }
 /// Насколько ствол выступает вперёд: где рисовать вспышку.
 fn muzzle_len(w: i32) -> f64 {
-    [0.26, 0.48, 0.84, 0.96].get(w as usize).copied().unwrap_or(0.26)
+    [0.26, 0.48, 0.84, 0.96, 0.9, 0.3].get(w as usize).copied().unwrap_or(0.26)
 }
 
 #[derive(Default)]
@@ -69,7 +80,7 @@ impl Actor {
     fn arms(&self, s: &Seen) -> M4 {
         let sp = (s.speed / 4.5).min(1.0);
         let sway = if s.ground { (self.phase * 2.0).sin() * 0.035 * sp } else { 0.0 };
-        chain(&[trans(s.p[0], s.p[1] - self.crouch * 0.5, s.p[2]), rot_y(s.yaw), trans(0.0, 1.36, 0.0), rot_x(s.pitch + sway)])
+        chain(&[trans(s.p[0], s.p[1] - self.crouch * 0.5, s.p[2]), rot_y(s.yaw), trans(0.0, 1.36, 0.0), rot_x(if s.using { -0.75 } else { s.pitch + sway })])
     }
     pub fn muzzle_at(&self, s: &Seen) -> [f64; 3] {
         let p = apply(&self.arms(s), [0.1, -0.02, -0.39 - muzzle_len(s.wpn)]);
@@ -102,9 +113,16 @@ impl Actor {
         }
         let upper = mul(&root, &trans(0.0, -ck * 0.5, 0.0));
         g.part(torso, &upper, l);
+        if s.carry {
+            // заряд на спине
+            g.part(kit.charge, &chain(&[upper, trans(0.0, 1.2, 0.15), rot_x(PI / 2.0)]), l);
+        }
         g.part(head, &chain(&[upper, trans(0.0, 1.46, 0.0), rot_x(s.pitch * 0.5)]), l);
         let hands = if s.alive { self.arms(s) } else { chain(&[upper, trans(0.0, 1.36, 0.0), rot_x(-0.4)]) };
         g.part(arms, &hands, l);
+        if s.using {
+            return;
+        }
         if let Some(gun) = kit.guns.get(s.wpn as usize) {
             g.part(*gun, &mul(&hands, &trans(0.1, -0.04, -0.36)), l);
         }
@@ -133,10 +151,20 @@ pub struct ViewModel {
     flash_t: f64,
     flash_rot: f64,
     cur: Option<Wpn>,
+    /// Взмах кочергой, от 1 до 0.
+    swing: f64,
 }
 impl ViewModel {
+    /// Рука ушла за гранатой: оружие на миг опускается.
+    pub fn dip(&mut self) {
+        self.switch_t = 0.45;
+    }
     pub fn fire(&mut self, w: Wpn) {
-        self.kick = (self.kick + match w { Wpn::Sniper => 1.4, Wpn::Pistol => 0.7, _ => 0.5 }).min(1.5);
+        if w == Wpn::Poker {
+            self.swing = 1.0;
+            return;
+        }
+        self.kick = (self.kick + match w { Wpn::Sniper | Wpn::Shotgun => 1.4, Wpn::Pistol => 0.7, _ => 0.5 }).min(1.5);
         self.flash_t = 0.05;
         self.flash_rot = rnd(0.0, 3.0);
     }
@@ -155,17 +183,19 @@ impl ViewModel {
         self.sway[0] += (-mouse[0] * 0.0006 - self.sway[0]) * f;
         self.sway[1] += (mouse[1] * 0.0006 - self.sway[1]) * f;
         self.flash_t -= dt;
+        self.swing = (self.swing - dt * 3.2).max(0.0);
         if !show {
             return;
         }
         let rk = (reload.clamp(0.0, 1.0) * PI).sin();
+        let hack = (self.swing * PI).sin();
         let root = chain(&[
             trans(
-                0.2 + self.bob.sin() * ba + self.sway[0],
+                0.2 + self.bob.sin() * ba + self.sway[0] - hack * 0.12,
                 -0.2 - self.bob.cos().abs() * ba - self.switch_t * 0.6 - rk * 0.12 + self.sway[1],
-                -0.42 + self.kick * 0.05,
+                -0.42 + self.kick * 0.05 - hack * 0.12,
             ),
-            rot_x(self.kick * 0.07 - rk * 0.6), rot_y(rk * 0.3), rot_z(rk * 0.25),
+            rot_x(self.kick * 0.07 - rk * 0.6 - hack * 0.9), rot_y(rk * 0.3 + hack * 0.35), rot_z(rk * 0.25),
         ]);
         let vp = persp(54.0, aspect, 0.01, 10.0);
         // оружие у камеры не темнеет в тёмной комнате; свет на нём — сверху слева
@@ -174,7 +204,7 @@ impl ViewModel {
         g.part(kit.guns[w as usize], &root, l);
         g.part(kit.vm_arms[team.min(1)][w as usize], &root, l);
         if self.flash_t > 0.0 {
-            let z = [-0.27, -0.5, -0.86, -1.05].get(w as usize).copied().unwrap_or(-0.3);
+            let z = [-0.27, -0.5, -0.86, -1.05, -0.9].get(w as usize).copied().unwrap_or(-0.3);
             let p = apply(&root, [0.0, 0.0, z]);
             let cam = Camera { vp, ..Camera::new([0.0; 3], 0.0, 0.0, 54.0, aspect) };
             sp.billboard(&cam, [p[0], p[1], p[2]], 0.17, self.flash_rot, [1.0, 0.72, 0.35, 1.0], Kind::Star);

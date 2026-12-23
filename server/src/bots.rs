@@ -1,6 +1,6 @@
-//! Боты: идут по маршрутам (налётчики) или держат точки (охрана), видят врага лучом, реагируют с задержкой,
-//! целятся с ошибкой и стреляют очередями. Под конец раунда идут искать оставшихся врагов.
-use crate::game::{Game, Phase, ROUND};
+//! Боты. Налётчики маршрутами подходят к выбранному месту, закладывают заряд и стерегут его; охрана держит точки,
+//! а после закладки идёт обезвреживать. Врага видят лучом (дым мешает), реагируют с задержкой, целятся с ошибкой.
+use crate::game::{Charge, Game, Phase, DEFUSE_R, ROUND};
 use crate::rng::Rng;
 use osobnyak_core::movement::{key, Body, Cmd, DT};
 use osobnyak_core::nav::Nav;
@@ -21,15 +21,30 @@ fn wrap(a: f64) -> f64 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
+    /// Подход к месту по своему маршруту.
     Route,
+    /// Идёт к месту закладки.
+    Site,
+    /// Стережёт место или заряд.
+    Guard,
+    /// Подбирает выпавший заряд.
+    Fetch,
+    /// Обезвреживает.
+    Defuse,
+    /// Держит точку обороны.
     Hold,
+    /// Проверяет, где пропал враг.
     Search,
+    /// Обходит точки.
     Hunt,
-    HuntLate,
+    /// Идёт прямо к врагам (разминка).
+    Chase,
 }
 
 pub struct Bot {
     seq: i32,
+    /// Личная меткость от 0 до 1; итог зависит ещё и от сложности.
+    talent: f64,
     skill: f64,
     yaw: f64,
     pitch: f64,
@@ -65,23 +80,33 @@ pub struct Bot {
     hold: Option<usize>,
     hold_until: f64,
     search_t: f64,
+    guard_t: f64,
+    look_yaw: f64,
+    look_t: f64,
+    /// Хочет бросить гранату в эту точку.
+    toss: Option<P3>,
 }
+
+/// Разброс меткости и прибавка к времени реакции по сложности.
+const SKILL: [(f64, f64, f64); 3] = [(0.1, 0.4, 0.28), (0.45, 0.9, 0.0), (0.85, 1.12, -0.06)];
 
 impl Bot {
     pub fn new(rng: &mut Rng) -> Bot {
         Bot {
-            seq: 0, skill: rng.range(0.45, 0.9), yaw: 0.0, pitch: 0.0, path: None, pi: 0, goal: None, repath_t: 0.0, target: None,
+            seq: 0, talent: rng.f(), skill: 0.6, yaw: 0.0, pitch: 0.0, path: None, pi: 0, goal: None, repath_t: 0.0, target: None,
             react: 0.0, lost_t: 0.0, last_seen: None, alert: None, hurt_t: 0.0, stuck_t: 0.0, stuck_n: 0, last_pos: None, unstick_t: 0.0,
             unstick_dir: 1.0, burst: 0.0, pause: 0.0, semi: false, alt_prev: false, aim_off: [0.0; 2], aim_head: false, strafe_t: 0.0,
             strafe_dir: 1.0, crouch_fight: false, mode: Mode::Route, route: 0, wp: 0, hold: None, hold_until: 0.0, search_t: 0.0,
+            guard_t: 0.0, look_yaw: 0.0, look_t: 0.0, toss: None,
         }
     }
     pub fn on_spawn(&mut self, g: &mut Game, me: usize) {
-        let (seq, skill) = (self.seq, self.skill);
-        *self = Bot { seq, skill, ..Bot::new(&mut g.rng) };
+        let (seq, talent) = (self.seq, self.talent);
+        let (lo, hi, _) = SKILL[g.diff];
+        *self = Bot { seq, talent, skill: lo + (hi - lo) * talent, ..Bot::new(&mut g.rng) };
         self.yaw = g.players[me].sim.body.yaw;
         if g.players[me].team == 0 {
-            self.route = g.rng.below(g.map.routes.len());
+            self.route = if g.rng.chance(0.25) { g.rng.below(g.map.routes.len()) } else { g.push[g.rng.chance(0.4) as usize] };
         } else {
             let taken: Vec<usize> = g.players.iter().filter(|p| p.team == 1).filter_map(|p| p.bot.as_ref()?.hold).collect();
             let free: Vec<usize> = (0..g.map.holds.len()).filter(|h| !taken.contains(h)).collect();
@@ -98,11 +123,18 @@ impl Bot {
             } else if money(g) >= 3350 {
                 g.buy(me, "rifle");
             } else if money(g) >= 1900 {
-                g.buy(me, "smg");
+                let w = if g.rng.chance(0.3) { "shotgun" } else { "smg" };
+                g.buy(me, w);
             }
         }
         if g.players[me].armor < 100 && money(g) >= 650 && (g.round > 1 || g.rng.chance(0.5)) {
             g.buy(me, "armor");
+        }
+        if money(g) >= 400 && g.rng.chance(0.5) {
+            g.buy(me, "kit");
+        }
+        if money(g) >= 300 && g.rng.chance(0.5) {
+            g.buy(me, "frag");
         }
     }
     pub fn on_sound(&mut self, me: P3, at: P3) {
@@ -135,15 +167,16 @@ impl Bot {
                 continue;
             }
             let (head, chest) = if qb.c { (1.0, 0.7) } else { (1.55, 1.1) };
-            if g.world.visible(eye, [qb.x, qb.y + head, qb.z]) || g.world.visible(eye, [qb.x, qb.y + chest, qb.z]) {
+            let sees = |h: f64| g.world.visible(eye, [qb.x, qb.y + h, qb.z]) && !g.smoked(eye, [qb.x, qb.y + h, qb.z]);
+            if sees(head) || sees(chest) {
                 best = Some((d, q.sim.id, q.pos()));
             }
         }
         if let Some((_, id, pos)) = best {
             if self.target != Some(id) {
                 self.target = Some(id);
-                self.react = g.rng.range(0.22, 0.4) + (1.0 - self.skill) * 0.3;
-                let e = 0.09 * (1.2 - self.skill);
+                self.react = g.rng.range(0.22, 0.4) + (1.0 - self.skill) * 0.3 + SKILL[g.diff].2;
+                let e = 0.09 * (1.2 - self.skill).max(0.03);
                 self.aim_off = [g.rng.range(-e, e), g.rng.range(-e, e) * 0.6];
                 self.aim_head = g.rng.chance(0.15 + 0.35 * self.skill);
                 self.crouch_fight = g.rng.chance(0.3);
@@ -155,6 +188,10 @@ impl Bot {
             if self.lost_t > 1.2 {
                 self.target = None;
                 if let Some(p) = self.last_seen {
+                    let d = Nav::flat(p, [b.x, b.y, b.z]);
+                    if my.sim.inv.frag > 0 && (7.0..20.0).contains(&d) && g.rng.chance(0.6) {
+                        self.toss = Some(p);
+                    }
                     self.set_goal(p);
                     self.mode = Mode::Search;
                     self.search_t = 6.0;
@@ -171,12 +208,47 @@ impl Bot {
         self.goal.is_none_or(|g| hypot2(g[0] - b.x, g[2] - b.z) < 1.2 && (g[1] - b.y).abs() < 1.5)
     }
 
-    fn plan_goal(&mut self, g: &mut Game, me: usize) {
-        let (b, team) = (g.players[me].sim.body, g.players[me].team);
-        if g.phase == Phase::Live && g.phase_t < 50.0 {
-            self.mode = Mode::HuntLate;
+    /// Ближе всех ли бот к точке среди живых ботов своей команды.
+    fn nearest(g: &Game, me: usize, at: P3) -> bool {
+        let team = g.players[me].team;
+        let d = |i: usize| Nav::flat(g.players[i].pos(), at) + (g.players[i].pos()[1] - at[1]).abs() * 3.0;
+        let mine = d(me);
+        !(0..g.players.len()).any(|i| {
+            let p = &g.players[i];
+            i != me && p.is_bot && p.alive && p.team == team && (d(i), i) < (mine, me)
+        })
+    }
+    /// Точка на расстоянии от lo до hi от заданной, откуда её видно.
+    fn spot_near(g: &mut Game, at: P3, lo: f64, hi: f64) -> P3 {
+        for _ in 0..12 {
+            let (a, r) = (g.rng.range(0.0, TAU), g.rng.range(lo, hi));
+            let (s, c) = a.sin_cos();
+            if let Some(n) = g.nav.nearest([at[0] + s * r, at[1], at[2] + c * r]) {
+                let p = g.nav.at(n);
+                let sees = g.world.visible([p[0], p[1] + 1.5, p[2]], [at[0], at[1] + 0.6, at[2]]);
+                if sees && (p[1] - at[1]).abs() < 1.0 && Nav::flat(p, at) < hi + 1.0 {
+                    return p;
+                }
+            }
         }
-        if self.mode == Mode::HuntLate {
+        at
+    }
+    fn site_spot(g: &mut Game) -> P3 {
+        let z = &g.map.sites[g.plan].zone;
+        let mid = [(z.x0 + z.x1) / 2.0, 0.0, (z.z0 + z.z1) / 2.0];
+        for _ in 0..12 {
+            let p = [g.rng.range(z.x0, z.x1), 0.0, g.rng.range(z.z0, z.z1)];
+            if let Some(q) = g.nav.nearest(p).map(|n| g.nav.at(n)).filter(|q| g.map.site_at(*q) == Some(g.plan) && q[1] < 0.3) {
+                return q;
+            }
+        }
+        mid
+    }
+
+    fn plan_goal(&mut self, g: &mut Game, me: usize) {
+        let (b, team, id) = (g.players[me].sim.body, g.players[me].team, g.players[me].sim.id);
+        if g.phase == Phase::Warm {
+            self.mode = Mode::Chase;
             if self.goal.is_none() || self.repath_t <= 0.0 {
                 let en: Vec<P3> = g.players.iter().filter(|q| q.alive && q.team != team).map(|q| q.pos()).collect();
                 if !en.is_empty() {
@@ -186,26 +258,80 @@ impl Bot {
             }
             return;
         }
+        let carrier = g.charge == Charge::Carried(id);
+        // заряд важнее прежних дел
+        match g.charge {
+            Charge::Dropped(p) if team == 0 && Self::nearest(g, me, p) => {
+                if self.mode != Mode::Fetch {
+                    self.mode = Mode::Fetch;
+                    self.set_goal(p);
+                }
+                return;
+            }
+            Charge::Planted { p, .. } => {
+                if team == 1 && Self::nearest(g, me, p) {
+                    if self.mode != Mode::Defuse {
+                        self.mode = Mode::Defuse;
+                        self.set_goal(p);
+                    }
+                    return;
+                }
+                if !matches!(self.mode, Mode::Guard | Mode::Search) {
+                    self.guard_t = g.rng.range(8.0, 16.0);
+                    self.mode = Mode::Guard;
+                    let spot = Self::spot_near(g, p, 2.0, 7.0);
+                    self.set_goal(spot);
+                }
+            }
+            _ if matches!(self.mode, Mode::Fetch | Mode::Defuse) => {
+                self.mode = if team == 0 { Mode::Site } else { Mode::Hunt };
+                self.goal = None;
+            }
+            _ => {}
+        }
         if self.mode == Mode::Search {
             if self.search_t > 0.0 && !self.arrived(&b) {
                 return;
             }
-            self.mode = if team == 0 { Mode::Route } else { Mode::Hunt };
+            self.mode = if team == 0 { Mode::Site } else { Mode::Hunt };
             self.goal = None;
         }
         if self.mode == Mode::Route {
             let route = &g.map.routes[self.route];
-            if self.goal.is_none() {
-                self.set_goal(route[self.wp.min(route.len() - 1)]);
+            // две первые точки маршрута — подход, дальше к месту; если времени мало, сразу к месту
+            if self.wp >= 2 || (g.phase == Phase::Live && g.phase_t < 45.0) {
+                self.mode = Mode::Site;
+                self.goal = None;
+            } else if self.goal.is_none() {
+                self.set_goal(route[self.wp]);
             } else if self.arrived(&b) {
                 self.wp += 1;
-                match route.get(self.wp) {
-                    Some(&p) => self.set_goal(p),
-                    None => {
-                        self.mode = Mode::Hunt;
-                        self.goal = None;
-                    }
-                }
+                self.goal = None;
+            }
+        }
+        if self.mode == Mode::Site {
+            if self.goal.is_none() {
+                let spot = Self::site_spot(g);
+                self.set_goal(spot);
+            } else if !carrier && self.arrived(&b) {
+                self.mode = Mode::Guard;
+                self.guard_t = g.rng.range(4.0, 9.0);
+            }
+        }
+        if self.mode == Mode::Guard {
+            if carrier {
+                self.mode = Mode::Site;
+                self.goal = None;
+                return;
+            }
+            self.guard_t -= DT;
+            if self.guard_t <= 0.0 && self.arrived(&b) {
+                self.guard_t = g.rng.range(6.0, 12.0);
+                let spot = match g.charge {
+                    Charge::Planted { p, .. } => Self::spot_near(g, p, 2.0, 7.0),
+                    _ => Self::site_spot(g),
+                };
+                self.set_goal(spot);
             }
         }
         if self.mode == Mode::Hold {
@@ -218,7 +344,7 @@ impl Bot {
             }
         }
         if self.mode == Mode::Hunt && self.arrived(&b) {
-            let pts: Vec<P3> = if team == 0 { g.map.holds.iter().map(|h| h.p).collect() } else { g.map.routes.iter().flatten().copied().collect() };
+            let pts: Vec<P3> = g.map.holds.iter().map(|h| h.p).collect();
             self.set_goal(pts[g.rng.below(pts.len())]);
         }
     }
@@ -234,7 +360,7 @@ impl Bot {
         let (a, t) = (g.nav.nearest([b.x, b.y, b.z]), g.nav.nearest(goal));
         self.path = g.nav.path(a, t);
         self.pi = 0;
-        self.repath_t = if self.mode == Mode::HuntLate { 4.0 } else { 12.0 };
+        self.repath_t = if self.mode == Mode::Chase { 4.0 } else { 12.0 };
     }
 
     /// Можно ли идти к точке по прямой: два луча по бокам на двух высотах.
@@ -257,6 +383,7 @@ impl Bot {
         let (id, team, b) = (g.players[me].sim.id, g.players[me].team, g.players[me].sim.body);
         let heavy = (g.tick_n + id as u64) % 6 == 0;
         let moving_phase = g.phase != Phase::Freeze;
+        let fighting = matches!(g.phase, Phase::Live | Phase::Planted | Phase::Warm);
         self.repath_t -= DT;
         self.hurt_t -= DT;
         self.search_t -= DT;
@@ -289,6 +416,22 @@ impl Bot {
         let mut move_to: Option<P3> = None;
         if moving_phase {
             self.plan_goal(g, me);
+        }
+        // дошёл до дела: закладывает или обезвреживает, если рядом нет врага
+        let here = [b.x, b.y, b.z];
+        let working = target.is_none() && match g.charge {
+            Charge::Carried(c) => c == id && self.mode == Mode::Site && g.phase == Phase::Live && self.arrived(&b) && g.map.site_at(here).is_some(),
+            Charge::Planted { p, .. } => {
+                self.mode == Mode::Defuse && g.phase == Phase::Planted && hypot3(p[0] - b.x, p[1] - b.y, p[2] - b.z) < DEFUSE_R - 0.25
+            }
+            _ => false,
+        };
+        if working {
+            k |= key::USE | key::CROUCH;
+            self.alert = None;
+        }
+        if target.is_some() || !fighting {
+            self.toss = None;
         }
 
         if let Some(tb) = target {
@@ -329,7 +472,7 @@ impl Bot {
             }
         }
 
-        let holding = self.mode == Mode::Hold && self.arrived(&b);
+        let holding = working || self.toss.is_some() || (matches!(self.mode, Mode::Hold | Mode::Guard) && self.arrived(&b));
         if target.is_none() && moving_phase && !holding {
             self.ensure_path(g, &b);
             if let Some(path) = &self.path {
@@ -351,9 +494,32 @@ impl Bot {
                 }
             }
         }
-        if let (true, None, Some(h)) = (holding, look, self.hold) {
-            let l = g.map.holds[h].look;
-            look = Some([l[0], l[1] + 1.4, l[2]]);
+        if holding && look.is_none() && !working {
+            if let (Mode::Hold, Some(h)) = (self.mode, self.hold) {
+                let l = g.map.holds[h].look;
+                look = Some([l[0], l[1] + 1.4, l[2]]);
+            } else {
+                // осматривается: чаще туда, где дальше видно
+                self.look_t -= DT;
+                if self.look_t <= 0.0 {
+                    self.look_t = g.rng.range(0.8, 2.0);
+                    let mut best = 0.0;
+                    // заложенный заряд не упускает из виду
+                    if let Charge::Planted { p, .. } = g.charge {
+                        if g.rng.chance(0.6) {
+                            (best, self.look_yaw) = (99.0, (-(p[0] - b.x)).atan2(-(p[2] - b.z)));
+                        }
+                    }
+                    for _ in 0..6 {
+                        let a = g.rng.range(-PI, PI);
+                        let far = g.world.raycast(b.eye(), [-a.sin(), 0.0, -a.cos()], 40.0).map_or(40.0, |h| h.t) * g.rng.range(0.6, 1.0);
+                        if far > best {
+                            (best, self.look_yaw) = (far, a);
+                        }
+                    }
+                }
+                look = Some([b.x - self.look_yaw.sin() * 10.0, b.eye()[1], b.z - self.look_yaw.cos() * 10.0]);
+            }
         }
 
         // поворот
@@ -364,12 +530,22 @@ impl Bot {
         } else if let Some(m) = move_to {
             want_yaw = (-(m[0] - b.x)).atan2(-(m[2] - b.z));
         }
+        if let Some(p) = self.toss {
+            // навесом: при скорости 15 м/с и тяжести 14 м/с² такой угол доносит гранату до точки
+            let d = Nav::flat(p, here);
+            want_yaw = (-(p[0] - b.x)).atan2(-(p[2] - b.z));
+            want_pitch = 0.5 * (14.0 * d / 225.0).min(1.0).asin() - 0.12;
+            if wrap(want_yaw - self.yaw).abs() < 0.05 && (want_pitch - self.pitch).abs() < 0.05 {
+                k |= key::FRAG;
+                self.toss = None;
+            }
+        }
         let turn = if target.is_some() { 9.0 } else { 5.0 } * (0.6 + self.skill * 0.6) * DT;
         self.yaw = wrap(self.yaw + wrap(want_yaw - self.yaw).clamp(-turn, turn));
         self.pitch += (want_pitch - self.pitch).clamp(-turn, turn);
 
         // стрельба
-        if let Some(tb) = target.filter(|_| self.react <= 0.0 && g.phase == Phase::Live) {
+        if let Some(tb) = target.filter(|_| self.react <= 0.0 && fighting) {
             let err = wrap(want_yaw - self.aim_off[0] - self.yaw).abs() + (want_pitch - self.aim_off[1] - self.pitch).abs();
             let dist = hypot2(tb.x - b.x, tb.z - b.z);
             let scope = def.scoped.is_some();
@@ -378,7 +554,7 @@ impl Bot {
                 if !self.alt_prev {
                     k |= key::ALT;
                 }
-            } else if err < tol + hypot2(self.aim_off[0], self.aim_off[1]) {
+            } else if err < tol + hypot2(self.aim_off[0], self.aim_off[1]) && (def.pellets == 1 || dist < 20.0) {
                 if def.auto {
                     if self.burst > 0.0 {
                         k |= key::FIRE;
@@ -422,7 +598,6 @@ impl Bot {
             self.stuck_t += DT;
             if self.stuck_t > 1.0 {
                 self.stuck_t = 0.0;
-                let here = [b.x, b.y, b.z];
                 let moved = self.last_pos.replace(here).map_or(9.0, |l| Nav::flat(l, here));
                 if moved < 0.35 && move_to.is_some() {
                     self.stuck_n += 1;
@@ -431,6 +606,7 @@ impl Bot {
                     if self.stuck_n >= 3 {
                         (self.path, self.goal, self.repath_t, self.stuck_n) = (None, None, 0.0, 0);
                         self.wp += (self.mode == Mode::Route) as usize;
+                        self.guard_t = 0.0;
                     }
                 } else {
                     self.stuck_n = 0;

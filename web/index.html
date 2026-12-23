@@ -14,7 +14,7 @@
   <div class="panel">
     <div class="studio">Ilbirs Games</div>
     <h1>ОСОБНЯК <span>5×5</span></h1>
-    <p class="sub">Командный шутер по локальной сети. Налётчики штурмуют особняк, охрана его защищает.</p>
+    <p class="sub">Командный шутер по локальной сети. Налётчики несут заряд в библиотеку или на кухню, охрана не даёт его взорвать.</p>
     <label>Имя <input id="inName" data-set="name" maxlength="16" placeholder="Игрок"></label>
     <div class="teams">
       <button id="team0" data-ui="team:0" class="team t0">Налётчики</button>
@@ -33,8 +33,9 @@
     <div id="menuMsg" class="msg"></div>
     <div id="lan"></div>
     <div class="keys">WASD — бег, Shift — шаг (тихо), C — присесть, Пробел — прыжок<br>
-      ЛКМ — огонь, ПКМ — прицел снайперки, R — перезарядка, 1/2/Q/колесо — оружие<br>
-      B — закупка, Tab — счёт, Esc — пауза и настройки</div>
+      ЛКМ — огонь, ПКМ — прицел снайперки, R — перезарядка, 1/2/3/Q/колесо — оружие<br>
+      E — заложить или обезвредить заряд, G — граната, F — дым<br>
+      B — закупка, Enter — чат, Tab — счёт, Esc — пауза и настройки</div>
   </div>
 </div>
 
@@ -51,6 +52,16 @@
     <div class="teams">
       <button data-ui="join:0" class="team t0">В налётчики</button>
       <button data-ui="join:1" class="team t1">В охрану</button>
+    </div>
+    <div id="host" class="hidden">
+      <b>Вы ведущий</b>
+      <label>Бойцов на сторону (пустые места займут боты)
+        <select id="inSize" data-set="size"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
+      </label>
+      <label>Боты
+        <select id="inDiff" data-set="diff"><option value="0">Лёгкие</option><option value="1">Обычные</option><option value="2">Сильные</option></select>
+      </label>
+      <button data-ui="restart" class="team">Начать матч заново</button>
     </div>
     <button data-ui="resume" class="play">ПРОДОЛЖИТЬ</button>
     <p class="sub">Щёлкните по игре, чтобы захватить мышь.</p>
@@ -72,12 +83,15 @@
   <div id="notes"></div>
   <div id="center"></div>
   <div id="spec"></div>
+  <div id="hint"></div>
+  <div id="use" class="hidden"><i></i></div>
   <div id="bl">
     <div class="stat"><span class="ico">✚</span><b id="hp">100</b></div>
     <div class="stat"><span class="ico">⛨</span><b id="ar">0</b></div>
   </div>
   <div id="money">$ <b id="mn">800</b> <span id="buyz">B — закупка</span></div>
   <div id="br">
+    <div id="gear"></div>
     <div id="wname"></div>
     <div class="stat"><b id="mag">12</b><small> / <span id="res">48</span></small></div>
   </div>
@@ -85,6 +99,8 @@
   <div id="board" class="hidden"></div>
   <div id="buy" class="hidden"></div>
 </div>
+
+<input id="say" class="hidden" maxlength="120" placeholder="Сообщение всем: Enter — отправить, Esc — закрыть">
 
 <div id="loading" class="screen"><div class="panel"><h2 id="loadMsg">Загрузка карты…</h2></div></div>
 

@@ -5,11 +5,11 @@ use crate::net::Out;
 use crate::rng::Rng;
 use osobnyak_core::json::{quote, Json};
 use osobnyak_core::map::{mansion, Map, Spawn};
-use osobnyak_core::movement::{sim_cmd, Body, Cmd, Sim, DT};
+use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT};
 use osobnyak_core::nav::Nav;
-use osobnyak_core::weapons::{Ammo, Fire, Inventory, Slot, Wpn, AMMO_PRICE, ARMOR_PRICE};
+use osobnyak_core::weapons::*;
 use osobnyak_core::world::{ray_box, World};
-use osobnyak_core::{hypot2, r2, r3, round_half_up};
+use osobnyak_core::{hypot2, hypot3, r2, r3, round_half_up};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::time::Instant;
@@ -28,6 +28,20 @@ const WIN_REWARD: i32 = 3000;
 const LOSS_BASE: i32 = 1400;
 const LOSS_STEP: i32 = 500;
 const LOSS_MAX: i32 = 2900;
+/// После этого раунда команды меняются сторонами.
+const HALF: i32 = 7;
+/// Сколько тикает заряд, закладка и обезвреживание (с набором и без), с.
+pub const FUSE: f64 = 38.0;
+const PLANT: f64 = 3.0;
+const DEFUSE: f64 = 8.0;
+const DEFUSE_KIT: f64 = 4.0;
+pub const DEFUSE_R: f64 = 1.9;
+/// Сколько держится дым и какого он радиуса.
+const SMOKE_T: f64 = 14.0;
+const SMOKE_R: f64 = 2.7;
+/// Коды в ленте убийств для того, что не оружие в руках.
+const BY_FRAG: i32 = 6;
+const BY_CHARGE: i32 = 7;
 /// Дальность пули, м.
 const MAX_SHOT: f64 = 160.0;
 /// Насколько далеко в прошлое откатываем цели, мс.
@@ -35,9 +49,14 @@ const REWIND_MS: f64 = 350.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
+    /// Живых игроков нет.
     Waiting,
+    /// Соперников нет: свободная стрельба с возрождением.
+    Warm,
     Freeze,
     Live,
+    /// Заряд заложен и тикает.
+    Planted,
     End,
     Over,
 }
@@ -45,12 +64,38 @@ impl Phase {
     fn name(self) -> &'static str {
         match self {
             Phase::Waiting => "waiting",
+            Phase::Warm => "warm",
             Phase::Freeze => "freeze",
             Phase::Live => "live",
+            Phase::Planted => "planted",
             Phase::End => "end",
             Phase::Over => "over",
         }
     }
+}
+
+type P3 = [f64; 3];
+
+/// Где заряд налётчиков.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Charge {
+    None,
+    Carried(i32),
+    Dropped(P3),
+    Planted { p: P3, site: usize, left: f64 },
+}
+struct Nade {
+    id: i32,
+    smoke: bool,
+    p: P3,
+    v: P3,
+    left: f64,
+    owner: i32,
+    team: usize,
+}
+struct Cloud {
+    p: P3,
+    left: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +127,15 @@ pub struct Player {
     last_seq: i32,
     hist: VecDeque<Past>,
     god: bool,
+    /// Кнопки последней исполненной команды.
+    keys: u32,
+    /// Доля закладки или обезвреживания от 0 до 1.
+    pub using: f64,
+    round_dmg: i32,
+    respawn: f64,
+    /// Когда можно снова писать в чат и бросать гранату (время матча).
+    chat_at: f64,
+    throw_at: f64,
 }
 impl Player {
     pub fn pos(&self) -> [f64; 3] {
@@ -129,6 +183,16 @@ pub struct Game {
     pub tick_n: u64,
     /// События для следующего снимка, готовыми кусками JSON.
     ev: Vec<String>,
+    pub charge: Charge,
+    /// Куда налётчики-боты несут заряд в этом раунде.
+    pub plan: usize,
+    /// Два маршрута этого раунда: идти группой безопаснее, чем пятью дорогами поодиночке.
+    pub push: [usize; 2],
+    nades: Vec<Nade>,
+    clouds: Vec<Cloud>,
+    /// Настройки ведущего: бойцов на сторону и сложность ботов 0–2.
+    size: usize,
+    pub diff: usize,
     bot_name: usize,
     roster_dirty: bool,
     roster_t: f64,
@@ -148,15 +212,12 @@ impl Game {
         let nav = Nav::new(&world, &map.bounds, &seeds);
         let mut g = Game {
             map, world, nav, rng, players: Vec::new(), next_id: 1, phase: Phase::Waiting, phase_t: 0.0, round: 0, score: [0; 2],
-            loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
+            loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), charge: Charge::None, plan: 0, push: [0; 2],
+            nades: vec![], clouds: vec![], size: TEAM_SIZE, diff: 1, bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
             epoch: Instant::now(), dev, quiet, shots: 0,
         };
         g.log(&format!("навигация: {} узлов за {} мс", g.nav.nodes.len(), t0.elapsed().as_millis()));
-        for team in 0..2 {
-            for _ in 0..TEAM_SIZE {
-                g.add_bot(team);
-            }
-        }
+        g.fit();
         g
     }
 
@@ -189,7 +250,8 @@ impl Game {
         self.players.push(Player {
             sim: Sim { id, body: Body::new(0.0, -50.0, 0.0, 0.0), inv: Inventory::default(), frozen: true },
             name, team, is_bot, bot: None, out, alive: false, hp: 0, armor: 0, money: START_MONEY, kills: 0, deaths: 0, ping: 0,
-            cmds: VecDeque::new(), credit: 0.0, last_queued: 0, last_seq: 0, hist: VecDeque::new(), god: false,
+            cmds: VecDeque::new(), credit: 0.0, last_queued: 0, last_seq: 0, hist: VecDeque::new(),
+            god: false, keys: 0, using: 0.0, round_dmg: 0, respawn: 0.0, chat_at: 0.0, throw_at: 0.0,
         });
         self.roster_dirty = true;
         self.players.len() - 1
@@ -200,6 +262,52 @@ impl Game {
         let i = self.new_player(name, team, None);
         self.players[i].bot = Some(Box::new(Bot::new(&mut self.rng)));
         i
+    }
+
+    /// Подгоняет число ботов под настройки и решает, идёт ли матч: нужны обе стороны и хотя бы один живой игрок.
+    fn fit(&mut self) {
+        for team in 0..2 {
+            let want = self.size.saturating_sub(self.humans(team));
+            while self.count(team, |p| p.is_bot) > want {
+                self.remove_bot(team);
+            }
+            while self.count(team, |p| p.is_bot) < want {
+                let i = self.add_bot(team);
+                self.enter(i);
+            }
+        }
+        let side = |t: usize| self.players.iter().any(|p| p.team == t);
+        if self.players.iter().all(|p| p.is_bot) {
+            if self.phase != Phase::Waiting {
+                self.log("игроков нет — ожидание");
+            }
+            self.phase = Phase::Waiting;
+            self.clear_field();
+        } else if !(side(0) && side(1)) {
+            if self.phase != Phase::Warm {
+                self.phase = Phase::Warm;
+                self.clear_field();
+                for i in 0..self.players.len() {
+                    self.enter(i);
+                }
+            }
+        } else if matches!(self.phase, Phase::Waiting | Phase::Warm) {
+            self.start_match();
+        }
+        self.roster_dirty = true;
+    }
+    fn clear_field(&mut self) {
+        self.charge = Charge::None;
+        self.nades.clear();
+        self.clouds.clear();
+    }
+    /// Ставит вошедшего на базу, если раунд ещё не начался.
+    fn enter(&mut self, i: usize) {
+        if matches!(self.phase, Phase::Freeze | Phase::Warm) && !self.players[i].alive {
+            let s = self.free_spawn(self.players[i].team);
+            self.spawn(i, s);
+            self.with_bot(i, |b, g| b.buy(g, i));
+        }
     }
 
     fn free_spawn(&mut self, team: usize) -> Spawn {
@@ -216,6 +324,10 @@ impl Game {
         p.alive = true;
         p.hp = 100;
         p.hist.clear();
+        (p.keys, p.using) = (0, 0.0);
+        if self.phase == Phase::Warm {
+            p.money = MAX_MONEY;
+        }
         let inv = &mut p.sim.inv;
         (inv.cd, inv.rl, inv.sc, inv.sa) = (0.0, 0.0, false, 0.0);
         self.with_bot(i, |b, g| b.on_spawn(g, i));
@@ -244,22 +356,14 @@ impl Game {
             return None;
         }
         self.log(&format!("+ {name} ({}) → {}", out.ip, TEAM_NAMES[team]));
+        let money = if self.count(team, |_| true) >= self.size { self.remove_bot(team) } else { None };
         let i = self.new_player(name.clone(), team, Some(out));
+        self.players[i].money = money.unwrap_or(START_MONEY).max(START_MONEY);
         let id = self.players[i].sim.id;
-        if let Some(money) = self.remove_bot(team) {
-            let me = self.idx(id)?;
-            self.players[me].money = money.max(START_MONEY);
-        }
-        let i = self.idx(id)?;
         self.players[i].send(&format!("{{\"t\":\"w\",\"id\":{id},\"team\":{team}}}"));
-        match self.phase {
-            Phase::Waiting => self.start_match(),
-            Phase::Freeze => {
-                let s = self.free_spawn(team);
-                self.spawn(i, s);
-            }
-            _ => {}
-        }
+        self.fit();
+        let i = self.idx(id)?;
+        self.enter(i);
         self.say(&format!("{name} вошёл за команду «{}»", TEAM_NAMES[team]));
         Some(id)
     }
@@ -271,7 +375,9 @@ impl Game {
         let pick = |alive: bool| self.players.iter().position(|p| p.team == team && p.is_bot && p.alive == alive);
         let i = pick(false).or_else(|| pick(true))?;
         self.roster_dirty = true;
-        Some(self.players.remove(i).money)
+        let p = self.players.remove(i);
+        self.drop_charge(p.sim.id, p.pos());
+        Some(p.money)
     }
 
     pub fn leave(&mut self, id: i32) {
@@ -279,16 +385,8 @@ impl Game {
         let p = self.players.remove(i);
         self.log(&format!("- {}", p.name));
         self.say(&format!("{} вышел", p.name));
-        let b = self.add_bot(p.team);
-        self.players[b].money = p.money;
-        if self.phase == Phase::Freeze {
-            let s = self.free_spawn(p.team);
-            self.spawn(b, s);
-        }
-        if self.players.iter().all(|p| p.is_bot) {
-            self.phase = Phase::Waiting;
-            self.log("игроков нет — ожидание");
-        }
+        self.drop_charge(id, p.pos());
+        self.fit();
     }
 
     fn change_team(&mut self, id: i32, team: i32) {
@@ -297,29 +395,44 @@ impl Game {
         if team > 1 || team == old || self.humans(team) >= TEAM_SIZE {
             return;
         }
+        let pos = self.players[i].pos();
+        self.drop_charge(id, pos);
         let p = &mut self.players[i];
-        if p.alive && self.phase == Phase::Live {
-            p.deaths += 1;
-        }
-        p.alive = false;
-        self.remove_bot(team);
-        let Some(i) = self.idx(id) else { return };
-        self.players[i].team = team;
-        let name = self.players[i].name.clone();
-        let b = self.add_bot(old);
-        if self.phase == Phase::Freeze {
-            let s = self.free_spawn(team);
-            self.spawn(i, s);
-            let s = self.free_spawn(old);
-            self.spawn(b, s);
+        p.deaths += (p.alive && matches!(self.phase, Phase::Live | Phase::Planted)) as i32;
+        (p.alive, p.team, p.sim.inv, p.armor) = (false, team, Inventory::default(), 0);
+        let name = p.name.clone();
+        self.fit();
+        if let Some(i) = self.idx(id) {
+            self.enter(i);
         }
         self.say(&format!("{name} перешёл в команду «{}»", TEAM_NAMES[team]));
+    }
+
+    /// Ведущий: тот, кто играет на самом сервере, иначе вошедший раньше всех.
+    fn admin(&self) -> i32 {
+        let humans = || self.players.iter().filter(|p| !p.is_bot);
+        let local = humans().find(|p| p.out.as_ref().is_some_and(|o| o.ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())));
+        local.or(humans().next()).map_or(0, |p| p.sim.id)
+    }
+    fn host_settings(&mut self, m: &Json) {
+        if let Some(n) = m.get("size").opt_num() {
+            self.size = n.clamp(0.0, TEAM_SIZE as f64) as usize;
+            self.fit();
+        }
+        if let Some(d) = m.get("diff").opt_num() {
+            self.diff = d.clamp(0.0, 2.0) as usize;
+        }
+        if m.get("restart").truthy() && !matches!(self.phase, Phase::Waiting | Phase::Warm) {
+            self.say("Ведущий начал матч заново");
+            self.start_match();
+        }
         self.roster_dirty = true;
     }
 
     pub fn on_message(&mut self, id: i32, m: &Json) {
         let Some(i) = self.idx(id) else { return };
         let ms = self.epoch.elapsed().as_millis() as f64;
+        let admin = self.admin() == id;
         let p = &mut self.players[i];
         match m.get("t").str() {
             "c" => {
@@ -343,6 +456,14 @@ impl Game {
             }
             "p" => p.ping = (ms - m.get("s").num()).clamp(0.0, 999.0) as i32,
             "team" => self.change_team(id, m.get("team").int()),
+            "host" if admin => self.host_settings(m),
+            "say" => {
+                let text: String = m.get("m").str().chars().filter(|c| !c.is_control()).take(120).collect();
+                if self.time >= p.chat_at && !text.trim().is_empty() {
+                    p.chat_at = self.time + 0.7;
+                    self.ev.push(format!("{{\"e\":\"say\",\"id\":{id},\"m\":{}}}", quote(text.trim())));
+                }
+            }
             "dev" if self.dev && p.alive => {
                 // только для проверок (--dev): поставить игрока в точку, сделать неуязвимым
                 if let Some(x) = m.get("x").opt_num() {
@@ -350,6 +471,17 @@ impl Game {
                     p.sim.body = Body::new(x, m.get("y").num(), m.get("z").num(), yaw);
                 }
                 p.god = m.get("god").truthy();
+                if m.get("charge").truthy() {
+                    self.charge = Charge::Carried(id);
+                }
+                if m.get("skip").truthy() {
+                    self.phase_t = 0.0;
+                }
+                if m.get("rich").truthy() {
+                    p.money = MAX_MONEY;
+                    p.sim.inv.frag = MAX_FRAG;
+                    p.sim.inv.smoke = MAX_SMOKE;
+                }
             }
             _ => {}
         }
@@ -359,6 +491,7 @@ impl Game {
     pub fn can_buy(&self, i: usize) -> bool {
         let p = &self.players[i];
         let elapsed = match self.phase {
+            Phase::Warm => return p.alive,
             Phase::Freeze => 0.0,
             Phase::Live => ROUND - self.phase_t + FREEZE,
             _ => return false,
@@ -388,7 +521,19 @@ impl Game {
                     a.res = a.id.def().res;
                 }
             }
-            (_, Some(w)) if w != Wpn::Pistol => {
+            ("frag", _) if p.money >= FRAG_PRICE && inv.frag < MAX_FRAG => {
+                p.money -= FRAG_PRICE;
+                inv.frag += 1;
+            }
+            ("smoke", _) if p.money >= SMOKE_PRICE && inv.smoke < MAX_SMOKE => {
+                p.money -= SMOKE_PRICE;
+                inv.smoke += 1;
+            }
+            ("kit", _) if p.team == 1 && p.money >= KIT_PRICE && !inv.kit => {
+                p.money -= KIT_PRICE;
+                inv.kit = true;
+            }
+            (_, Some(w)) if w.def().price > 0 => {
                 let price = w.def().price;
                 if p.money < price || inv.p.is_some_and(|a| a.id == w) {
                     return false;
@@ -414,13 +559,27 @@ impl Game {
     }
     fn start_round(&mut self) {
         self.round += 1;
+        let swap = self.round == HALF + 1;
+        if swap {
+            // стороны закреплены за номерами команд, поэтому меняются сами игроки и счёт
+            for p in &mut self.players {
+                (p.team, p.money, p.alive) = (1 - p.team, START_MONEY, false);
+            }
+            self.score.swap(0, 1);
+            self.loss_streak = [0; 2];
+            self.log("смена сторон");
+        }
         (self.phase, self.phase_t) = (Phase::Freeze, FREEZE);
+        self.clear_field();
+        self.plan = self.rng.below(2);
+        self.push = [0; 2].map(|_| self.rng.below(self.map.routes.len()));
         for team in 0..2 {
             let mut spots = self.map.spawns[team].clone();
             self.rng.shuffle(&mut spots);
             let list: Vec<usize> = (0..self.players.len()).filter(|&i| self.players[i].team == team).collect();
             for (n, i) in list.into_iter().enumerate() {
                 let p = &mut self.players[i];
+                p.round_dmg = 0;
                 if !p.alive {
                     p.sim.inv = Inventory::default();
                     p.armor = 0;
@@ -434,7 +593,11 @@ impl Game {
                 self.with_bot(i, |b, g| b.buy(g, i));
             }
         }
-        self.ev.push(format!("{{\"e\":\"round\",\"n\":{}}}", self.round));
+        let raiders: Vec<i32> = self.players.iter().filter(|p| p.team == 0).map(|p| p.sim.id).collect();
+        if !raiders.is_empty() {
+            self.charge = Charge::Carried(raiders[self.rng.below(raiders.len())]);
+        }
+        self.ev.push(format!("{{\"e\":\"round\",\"n\":{},\"swap\":{}}}", self.round, swap as u8));
         self.log(&format!("раунд {}, счёт {}:{}", self.round, self.score[0], self.score[1]));
         self.roster_dirty = true;
     }
@@ -453,7 +616,9 @@ impl Game {
         }
         let [a, b] = self.score;
         let w = winner.map_or(-1, |w| w as i32);
-        self.ev.push(format!("{{\"e\":\"end\",\"w\":{w},\"reason\":{},\"sc\":[{a},{b}]}}", quote(reason)));
+        let best = self.players.iter().filter(|p| Some(p.team) == winner && p.round_dmg > 0).max_by_key(|p| p.round_dmg);
+        let mvp = best.map_or(String::new(), |p| format!(",\"mvp\":{},\"md\":{}", quote(&p.name), p.round_dmg));
+        self.ev.push(format!("{{\"e\":\"end\",\"w\":{w},\"reason\":{},\"sc\":[{a},{b}]{mvp}}}", quote(reason)));
         let who = winner.map_or("ничья".into(), |w| format!("победа {}", TEAM_NAMES[w]));
         self.log(&format!("раунд {}: {who} ({reason}), счёт {a}:{b}", self.round));
         if let Some(w) = winner.filter(|&w| self.score[w] >= WIN_ROUNDS) {
@@ -464,86 +629,298 @@ impl Game {
         self.roster_dirty = true;
     }
     fn update_phase(&mut self) {
-        if self.phase == Phase::Waiting {
-            return;
+        match self.phase {
+            Phase::Waiting => return,
+            Phase::Warm => {
+                for i in 0..self.players.len() {
+                    if !self.players[i].alive && self.time > self.players[i].respawn {
+                        self.enter(i);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         self.phase_t -= DT;
         let done = self.phase_t <= 0.0;
+        let alive = [0, 1].map(|t| self.count(t, |p| p.alive) > 0);
         match self.phase {
             Phase::Freeze if done => {
                 (self.phase, self.phase_t) = (Phase::Live, ROUND);
                 self.ev.push("{\"e\":\"go\"}".into());
             }
-            Phase::Live => match (self.count(0, |p| p.alive) > 0, self.count(1, |p| p.alive) > 0) {
-                (false, false) => self.end_round(None, "всех убили"),
-                (false, true) => self.end_round(Some(1), "налётчики уничтожены"),
-                (true, false) => self.end_round(Some(0), "охрана уничтожена"),
+            Phase::Live => match alive {
+                [false, false] => self.end_round(None, "никого не осталось"),
+                [false, true] => self.end_round(Some(1), "налётчики уничтожены"),
+                [true, false] => self.end_round(Some(0), "охрана уничтожена"),
                 _ if done => self.end_round(Some(1), "время вышло"),
                 _ => {}
             },
+            // после закладки налётчикам уже не обязательно выживать
+            Phase::Planted if !alive[1] => self.end_round(Some(0), "охрана уничтожена"),
             Phase::End if done => self.start_round(),
             Phase::Over if done => self.start_match(),
             _ => {}
         }
     }
 
-    // ---------- стрельба ----------
-    fn fire(&mut self, i: usize, cmd: &Cmd, shot: Fire) {
-        self.shots += 1;
+    // ---------- заряд ----------
+    fn drop_charge(&mut self, id: i32, at: P3) {
+        if self.charge == Charge::Carried(id) {
+            let y = self.world.floor_at(at[0], at[2], at[1] + 0.5);
+            self.charge = Charge::Dropped([at[0], if y.is_finite() { y } else { at[1] }, at[2]]);
+        }
+    }
+    /// Может ли игрок сейчас закладывать или обезвреживать, и сколько это займёт.
+    fn use_time(&self, i: usize) -> Option<f64> {
         let p = &self.players[i];
-        let (o, d, id, team) = (p.sim.body.eye(), shot.dir, p.sim.id, p.team);
-        let wall = self.world.raycast(o, d, MAX_SHOT);
-        let mut best = wall.map_or(MAX_SHOT, |h| h.t);
-        let mut hit: Option<(usize, Zone)> = None;
-        let now = self.now_ms();
-        let rt = if p.is_bot || cmd.rt == 0.0 { now } else { cmd.rt.clamp(now - REWIND_MS, now) };
-        for (j, q) in self.players.iter().enumerate() {
-            if j == i || !q.alive || q.team == team {
-                continue;
+        if !p.alive || !p.sim.body.g || p.sim.body.speed() > 1.2 {
+            return None;
+        }
+        match self.charge {
+            Charge::Carried(id) if self.phase == Phase::Live && id == p.sim.id => self.map.site_at(p.pos()).map(|_| PLANT),
+            Charge::Planted { p: c, .. } if self.phase == Phase::Planted && p.team == 1 => {
+                let a = p.pos();
+                let near = hypot3(a[0] - c[0], a[1] - c[1], a[2] - c[2]) < DEFUSE_R;
+                near.then_some(if p.sim.inv.kit { DEFUSE_KIT } else { DEFUSE })
             }
-            let (f, c) = q.pos_at(rt);
-            let top = f[1] + if c { 1.2 } else { 1.8 };
-            let hip = f[1] + if c { 0.45 } else { 0.85 };
-            for (zone, r, lo, hi) in [(Zone::Head, 0.17, top - 0.34, top), (Zone::Body, 0.3, hip, top - 0.34), (Zone::Legs, 0.26, f[1], hip)] {
-                if let Some(t) = ray_box(o, d, [f[0] - r, lo, f[2] - r], [f[0] + r, hi, f[2] + r], best) {
-                    if t < best {
-                        best = t;
-                        hit = Some((j, zone));
+            _ => None,
+        }
+    }
+    fn update_charge(&mut self) {
+        if let Charge::Dropped(c) = self.charge {
+            let near = |p: &&Player| p.alive && p.team == 0 && hypot3(p.pos()[0] - c[0], p.pos()[1] - c[1], p.pos()[2] - c[2]) < 1.5;
+            if let Some(p) = self.players.iter().find(near) {
+                self.charge = Charge::Carried(p.sim.id);
+                self.ev.push(format!("{{\"e\":\"took\",\"id\":{}}}", p.sim.id));
+            }
+        }
+        for i in 0..self.players.len() {
+            let time = self.use_time(i).filter(|_| self.players[i].keys & key::USE != 0);
+            let p = &mut self.players[i];
+            let Some(time) = time else {
+                p.using = 0.0;
+                continue;
+            };
+            let begin = p.using == 0.0;
+            p.using += DT / time;
+            if p.using < 1.0 {
+                if begin {
+                    // возню с зарядом слышно вблизи
+                    let (team, at) = (p.team, p.pos());
+                    self.ev.push(format!("{{\"e\":\"use\",\"p\":{}}}", v2(at)));
+                    for q in self.players.iter_mut().filter(|q| q.alive && q.team != team && hypot3(q.pos()[0] - at[0], q.pos()[1] - at[1], q.pos()[2] - at[2]) < 16.0) {
+                        let me = q.pos();
+                        if let Some(b) = &mut q.bot {
+                            b.on_sound(me, [at[0], at[1] + 1.0, at[2]]);
+                        }
                     }
                 }
+                continue;
+            }
+            p.using = 0.0;
+            p.money = MAX_MONEY.min(p.money + 300);
+            let (id, at) = (p.sim.id, p.pos());
+            if let Charge::Carried(_) = self.charge {
+                let site = self.map.site_at(at).unwrap_or(0);
+                self.charge = Charge::Planted { p: at, site, left: FUSE };
+                (self.phase, self.phase_t) = (Phase::Planted, FUSE);
+                self.ev.push(format!("{{\"e\":\"plant\",\"id\":{id},\"s\":{site},\"p\":{}}}", v2(at)));
+                self.log(&format!("заряд заложен {}", self.map.sites[site].at));
+            } else {
+                self.charge = Charge::None;
+                self.ev.push(format!("{{\"e\":\"defuse\",\"id\":{id}}}"));
+                self.end_round(Some(1), "заряд обезврежен");
             }
         }
-        let e: [f64; 3] = std::array::from_fn(|k| o[k] + d[k] * best);
-        let mut ev = format!("{{\"e\":\"shot\",\"id\":{id},\"w\":{},\"o\":{},\"x\":{},\"hp\":{}", shot.wpn as u8, v2(o), v2(e), hit.is_some() as u8);
-        if let (None, Some(h)) = (hit, wall) {
-            let _ = write!(ev, ",\"n\":[{},{},{}]", h.n[0] + 0.0, h.n[1] + 0.0, h.n[2] + 0.0);
-        }
-        ev.push('}');
-        self.ev.push(ev);
-        for q in self.players.iter_mut().filter(|q| q.alive && q.team != team) {
-            let at = q.pos();
-            if let Some(b) = &mut q.bot {
-                b.on_sound(at, o);
+        if let Charge::Planted { p, left, .. } = &mut self.charge {
+            *left -= DT;
+            if *left <= 0.0 {
+                let at = [p[0], p[1] + 0.3, p[2]];
+                self.charge = Charge::None;
+                if self.phase == Phase::Planted {
+                    self.end_round(Some(0), "заряд взорван");
+                }
+                self.blast(at, 22.0, 240.0, None, BY_CHARGE);
             }
-        }
-        if let Some((j, zone)) = hit {
-            self.damage(j, i, shot.wpn, zone, best);
         }
     }
 
-    fn damage(&mut self, victim: usize, attacker: usize, w: Wpn, zone: Zone, dist: f64) {
-        let def = w.def();
-        let (apos, aid) = (self.players[attacker].pos(), self.players[attacker].sim.id);
-        let mul = match zone {
-            Zone::Head => def.head,
-            Zone::Body => 1.0,
-            Zone::Legs => def.legs,
-        };
-        let mut dmg = def.dmg * mul * def.range.powf(dist / 10.0);
+    // ---------- гранаты и дым ----------
+    fn throw(&mut self, i: usize, smoke: bool) {
+        let p = &mut self.players[i];
+        let inv = &mut p.sim.inv;
+        let n = if smoke { &mut inv.smoke } else { &mut inv.frag };
+        if *n <= 0 || p.sim.frozen || self.time < p.throw_at {
+            return;
+        }
+        *n -= 1;
+        p.throw_at = self.time + 0.8;
+        let b = &p.sim.body;
+        let d = aim_dir(b.yaw, b.pitch);
+        let v = [d[0] * 15.0 + b.vx * 0.5, d[1] * 15.0 + 2.2, d[2] * 15.0 + b.vz * 0.5];
+        let (owner, team, eye) = (p.sim.id, p.team, b.eye());
+        let id = self.next_id;
+        self.next_id += 1;
+        self.nades.push(Nade { id, smoke, p: eye, v, left: if smoke { 1.6 } else { 1.8 }, owner, team });
+        self.ev.push(format!("{{\"e\":\"throw\",\"id\":{owner}}}"));
+    }
+    fn update_nades(&mut self) {
+        /// Полуразмер гранаты: на столько не долетает до стены.
+        const R: f64 = 0.08;
+        for n in &mut self.nades {
+            n.left -= DT;
+            n.v[1] -= 14.0 * DT;
+            let mut part = 1.0;
+            for _ in 0..3 {
+                let len = hypot3(n.v[0], n.v[1], n.v[2]) * DT * part;
+                if len < 1e-6 {
+                    break;
+                }
+                let d = n.v.map(|v| v * DT * part / len);
+                let hit = self.world.raycast(n.p, d, len + R);
+                let go = hit.map_or(len, |h| (h.t - R).max(0.0));
+                for k in 0..3 {
+                    n.p[k] += d[k] * go;
+                }
+                let Some(h) = hit else { break };
+                let into = (0..3).map(|k| n.v[k] * h.n[k]).sum::<f64>();
+                for k in 0..3 {
+                    n.v[k] = (n.v[k] - 1.42 * into * h.n[k]) * 0.8;
+                }
+                if h.n[1] > 0.5 && n.v[1].abs() < 0.7 {
+                    n.v[1] = 0.0;
+                }
+                part *= 1.0 - (go / len).min(1.0);
+            }
+        }
+        self.clouds.iter_mut().for_each(|c| c.left -= DT);
+        self.clouds.retain(|c| c.left > 0.0);
+        while let Some(i) = self.nades.iter().position(|n| n.left <= 0.0) {
+            let n = self.nades.remove(i);
+            if n.smoke {
+                self.clouds.push(Cloud { p: n.p, left: SMOKE_T });
+                self.ev.push(format!("{{\"e\":\"puff\",\"p\":{}}}", v2(n.p)));
+            } else {
+                self.blast(n.p, 7.0, 120.0, Some((n.owner, n.team)), BY_FRAG);
+            }
+        }
+    }
+    /// Взрыв. От своей гранаты команда не страдает, но сам бросивший — да.
+    fn blast(&mut self, c: P3, r: f64, dmg: f64, from: Option<(i32, usize)>, code: i32) {
+        self.ev.push(format!("{{\"e\":\"boom\",\"p\":{},\"r\":{r}}}", v2(c)));
+        for j in 0..self.players.len() {
+            let q = &self.players[j];
+            if !q.alive || from.is_some_and(|(id, team)| q.team == team && q.sim.id != id) {
+                continue;
+            }
+            let b = q.pos();
+            let l = hypot3(b[0] - c[0], b[1] + 0.9 - c[1], b[2] - c[2]);
+            // за стеной не достаёт; заряд сносит и через стены, но слабее
+            let open = [0.3, 1.0, 1.6].iter().any(|h| self.world.visible([c[0], c[1] + 0.15, c[2]], [b[0], b[1] + h, b[2]]));
+            let k = if open { 1.0 } else if code == BY_CHARGE { 0.6 } else { 0.0 };
+            if l < r && k > 0.0 {
+                self.hurt(j, from.map(|f| f.0), dmg * (1.0 - l / r) * k, 0.0, 0.6, code, false, c);
+            }
+        }
+    }
+    /// Закрывает ли дым отрезок a–b.
+    pub fn smoked(&self, a: P3, b: P3) -> bool {
+        self.clouds.iter().filter(|c| c.left < SMOKE_T - 0.6 && c.left > 1.0).any(|c| {
+            let m = [c.p[0], c.p[1] + 1.2, c.p[2]];
+            let d: P3 = std::array::from_fn(|k| b[k] - a[k]);
+            let l2 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-9);
+            let t = ((0..3).map(|k| (m[k] - a[k]) * d[k]).sum::<f64>() / l2).clamp(0.0, 1.0);
+            hypot3(a[0] + d[0] * t - m[0], a[1] + d[1] * t - m[1], a[2] + d[2] * t - m[2]) < SMOKE_R
+        })
+    }
+
+    // ---------- стрельба ----------
+    fn fire(&mut self, i: usize, cmd: &Cmd, shot: Fire) {
+        self.shots += 1;
+        let def = shot.wpn.def();
+        let melee = def.reach > 0.0;
+        let p = &self.players[i];
+        let (o, id, team) = (p.sim.body.eye(), p.sim.id, p.team);
+        let now = self.now_ms();
+        let rt = if p.is_bot || cmd.rt == 0.0 { now } else { cmd.rt.clamp(now - REWIND_MS, now) };
+        // где стояли враги в тот момент, который стрелок видел на экране
+        let targets: Vec<(usize, P3, bool)> = self.players.iter().enumerate().filter(|(j, q)| *j != i && q.alive && q.team != team).map(|(j, q)| {
+            let (f, c) = q.pos_at(rt);
+            (j, f, c)
+        }).collect();
+        // урон по каждому задетому: в корпус и голову, в ноги, была ли голова
+        let mut got: Vec<(usize, f64, f64, bool)> = Vec::new();
+        let mut ends = String::new();
+        for d in &shot.dirs {
+            let d = *d;
+            let max = if melee { def.reach } else { MAX_SHOT };
+            let wall = self.world.raycast(o, d, max);
+            let mut best = wall.map_or(max, |h| h.t);
+            let mut hit: Option<(usize, Zone)> = None;
+            for &(j, f, c) in &targets {
+                let top = f[1] + if c { 1.2 } else { 1.8 };
+                let hip = f[1] + if c { 0.45 } else { 0.85 };
+                // кочергой попасть легче, чем пулей
+                let fat = if melee { 0.2 } else { 0.0 };
+                for (zone, r, lo, hi) in [(Zone::Head, 0.17, top - 0.34, top), (Zone::Body, 0.3, hip, top - 0.34), (Zone::Legs, 0.26, f[1], hip)] {
+                    let r = r + fat;
+                    if let Some(t) = ray_box(o, d, [f[0] - r, lo, f[2] - r], [f[0] + r, hi, f[2] + r], best) {
+                        if t < best {
+                            best = t;
+                            hit = Some((j, zone));
+                        }
+                    }
+                }
+            }
+            let e = v2(std::array::from_fn(|k| o[k] + d[k] * best));
+            let _ = match (hit, wall) {
+                (None, Some(h)) => write!(ends, ",[{},{},{},{}]", &e[1..e.len() - 1], h.n[0] + 0.0, h.n[1] + 0.0, h.n[2] + 0.0),
+                _ => write!(ends, ",{e}"),
+            };
+            if let Some((j, zone)) = hit {
+                let mut dmg = def.dmg * def.range.powf(best / 10.0);
+                dmg *= match zone {
+                    Zone::Head => def.head,
+                    Zone::Body => 1.0,
+                    Zone::Legs => def.legs,
+                };
+                let yaw = self.players[j].sim.body.yaw;
+                if melee && -yaw.sin() * d[0] - yaw.cos() * d[2] > 0.5 {
+                    dmg *= 2.4; // в спину
+                }
+                let n = got.iter().position(|g| g.0 == j).unwrap_or_else(|| {
+                    got.push((j, 0.0, 0.0, false));
+                    got.len() - 1
+                });
+                let g = &mut got[n];
+                if zone == Zone::Legs { g.2 += dmg } else { g.1 += dmg }
+                g.3 |= zone == Zone::Head;
+            }
+        }
+        self.ev.push(format!("{{\"e\":\"shot\",\"id\":{id},\"w\":{},\"o\":{},\"x\":[{}]}}", shot.wpn as u8, v2(o), &ends[1..]));
+        if !melee {
+            for q in self.players.iter_mut().filter(|q| q.alive && q.team != team) {
+                let at = q.pos();
+                if let Some(b) = &mut q.bot {
+                    b.on_sound(at, o);
+                }
+            }
+        }
+        let from = self.players[i].pos();
+        for (j, body, legs, head) in got {
+            self.hurt(j, Some(id), body, legs, def.pen, shot.wpn as i32, head, from);
+        }
+    }
+
+    /// Урон игроку. body — в защищённые бронёй места, bare — мимо неё; pen — какая доля проходит сквозь броню.
+    #[allow(clippy::too_many_arguments)]
+    fn hurt(&mut self, victim: usize, by: Option<i32>, body: f64, bare: f64, pen: f64, code: i32, head: bool, from: P3) {
         let q = &mut self.players[victim];
-        if q.armor > 0 && zone != Zone::Legs {
-            let mut hp = dmg * def.pen;
-            let mut ar = (dmg - hp) * 0.5;
+        let mut dmg = body;
+        if q.armor > 0 {
+            let mut hp = body * pen;
+            let mut ar = (body - hp) * 0.5;
             if ar > q.armor as f64 {
                 hp += (ar - q.armor as f64) * 2.0;
                 ar = q.armor as f64;
@@ -551,32 +928,40 @@ impl Game {
             q.armor = round_half_up(q.armor as f64 - ar).max(0.0) as i32;
             dmg = hp;
         }
-        let d = if q.god { 0 } else { round_half_up(dmg).max(1.0) as i32 };
+        let d = if q.god { 0 } else { round_half_up(dmg + bare).max(1.0) as i32 };
+        let taken = d.min(q.hp);
         q.hp -= d;
-        let hs = zone == Zone::Head;
-        self.ev.push(format!("{{\"e\":\"hit\",\"v\":{},\"a\":{aid},\"d\":{d},\"z\":{},\"ax\":{},\"az\":{}}}", q.sim.id, hs as u8, r2(apos[0]), r2(apos[2])));
+        let (vid, dead) = (q.sim.id, q.hp <= 0);
+        let aid = by.unwrap_or(0);
+        self.ev.push(format!("{{\"e\":\"hit\",\"v\":{vid},\"a\":{aid},\"d\":{d},\"z\":{},\"ax\":{},\"az\":{}}}", head as u8, r2(from[0]), r2(from[2])));
         if let Some(b) = &mut q.bot {
-            b.on_hurt(apos);
+            b.on_hurt(from);
         }
-        if q.hp <= 0 {
-            self.kill(victim, attacker, w, hs);
+        if let Some(a) = by.filter(|&a| a != vid).and_then(|a| self.idx(a)) {
+            self.players[a].round_dmg += taken;
+        }
+        if dead {
+            self.kill(victim, by, code, head);
         }
     }
-    fn kill(&mut self, victim: usize, attacker: usize, w: Wpn, hs: bool) {
+    fn kill(&mut self, victim: usize, by: Option<i32>, code: i32, hs: bool) {
         let q = &mut self.players[victim];
-        (q.hp, q.alive, q.armor) = (0, false, 0);
+        (q.hp, q.alive, q.armor, q.using) = (0, false, 0, 0.0);
         q.deaths += 1;
+        q.respawn = self.time + 2.0;
         q.sim.inv = Inventory::default();
-        let (vid, vname, vteam) = (q.sim.id, q.name.clone(), q.team);
-        let a = &mut self.players[attacker];
-        if a.team != vteam {
+        let (vid, vname, vteam, at) = (q.sim.id, q.name.clone(), q.team, q.pos());
+        self.drop_charge(vid, at);
+        let killer = by.and_then(|a| self.idx(a)).filter(|&a| self.players[a].team != vteam);
+        if let Some(a) = killer {
+            let a = &mut self.players[a];
             a.kills += 1;
-            a.money = MAX_MONEY.min(a.money + w.def().reward);
+            a.money = MAX_MONEY.min(a.money + Wpn::from_code(code).map_or(300, |w| w.def().reward));
         }
-        let (aid, aname) = (a.sim.id, a.name.clone());
-        self.ev.push(format!("{{\"e\":\"kill\",\"k\":{aid},\"v\":{vid},\"w\":{},\"hs\":{}}}", w as u8, hs as u8));
+        self.ev.push(format!("{{\"e\":\"kill\",\"k\":{},\"v\":{vid},\"w\":{code},\"hs\":{}}}", by.unwrap_or(0), hs as u8));
         if self.dev {
-            self.log(&format!("  {aname} → {vname} ({}{})", w.def().id, if hs { ", в голову" } else { "" }));
+            let name = killer.map_or("—".to_string(), |a| self.players[a].name.clone());
+            self.log(&format!("  {name} → {vname} (код {code}{})", if hs { ", в голову" } else { "" }));
         }
         self.roster_dirty = true;
     }
@@ -613,6 +998,8 @@ impl Game {
                 }
             }
         }
+        self.update_nades();
+        self.update_charge();
         let now = self.now_ms();
         for p in self.players.iter_mut().filter(|p| p.alive) {
             p.hist.push_back(Past { t: now, p: p.pos(), c: p.sim.body.c });
@@ -635,6 +1022,14 @@ impl Game {
         }
     }
     fn step(&mut self, i: usize, cmd: &Cmd) {
+        let p = &mut self.players[i];
+        let pressed = cmd.k & !p.keys;
+        p.keys = cmd.k;
+        for (bit, smoke) in [(key::FRAG, false), (key::SMOKE, true)] {
+            if pressed & bit != 0 {
+                self.throw(i, smoke);
+            }
+        }
         if let Some(shot) = sim_cmd(&self.world, &mut self.players[i].sim, cmd) {
             self.fire(i, cmd, shot);
         }
@@ -645,7 +1040,8 @@ impl Game {
         let l: Vec<String> = self.players.iter().map(|p| {
             format!("[{},{},{},{},{},{},{},{},{}]", p.sim.id, quote(&p.name), p.team, p.is_bot as u8, p.kills, p.deaths, p.ping, p.alive as u8, p.money)
         }).collect();
-        let msg = format!("{{\"t\":\"r\",\"l\":[{}],\"tn\":[{},{}]}}", l.join(","), quote(TEAM_NAMES[0]), quote(TEAM_NAMES[1]));
+        let msg = format!("{{\"t\":\"r\",\"l\":[{}],\"tn\":[{},{}],\"ad\":{},\"size\":{},\"diff\":{}}}",
+            l.join(","), quote(TEAM_NAMES[0]), quote(TEAM_NAMES[1]), self.admin(), self.size, self.diff);
         self.players.iter().for_each(|p| p.send(&msg));
     }
 
@@ -660,19 +1056,33 @@ impl Game {
         );
         for (n, p) in self.players.iter().enumerate() {
             let (b, inv) = (&p.sim.body, &p.sim.inv);
-            let flags = p.alive as u8 | (b.c as u8) << 1 | (b.g as u8) << 2 | (inv.sc as u8) << 3 | ((inv.rl > 0.0) as u8) << 4;
+            let flags = p.alive as u8 | (b.c as u8) << 1 | (b.g as u8) << 2 | (inv.sc as u8) << 3 | ((inv.rl > 0.0) as u8) << 4
+                | ((p.using > 0.0) as u8) << 5 | ((self.charge == Charge::Carried(p.sim.id)) as u8) << 6;
             let _ = write!(
                 s, "{}[{},{},{},{},{},{},{flags},{},{}]", if n > 0 { "," } else { "" },
                 p.sim.id, r2(b.x), r3(b.y), r2(b.z), r3(b.yaw), r3(b.pitch), inv.wpn() as u8, p.team
             );
         }
-        let _ = write!(s, "],\"ev\":[{}],\"me\":", ev.join(","));
+        // заряд: [где он, у кого, x, y, z, место, сколько осталось]
+        let (state, who, at, site, left) = match self.charge {
+            Charge::None => (0, 0, [0.0; 3], 0, 0.0),
+            Charge::Carried(id) => (1, id, [0.0; 3], 0, 0.0),
+            Charge::Dropped(p) => (2, 0, p, 0, 0.0),
+            Charge::Planted { p, site, left } => (3, 0, p, site, left),
+        };
+        let nades: Vec<String> = self.nades.iter().map(|n| format!("[{},{},{},{},{}]", n.id, n.smoke as u8, r2(n.p[0]), r2(n.p[1]), r2(n.p[2]))).collect();
+        let clouds: Vec<String> = self.clouds.iter().map(|c| format!("[{},{},{},{}]", r2(c.p[0]), r2(c.p[1]), r2(c.p[2]), r2(c.left))).collect();
+        let _ = write!(
+            s, "],\"ch\":[{state},{who},{},{},{},{site},{}],\"nd\":[{}],\"sm\":[{}],\"ev\":[{}],\"me\":", r2(at[0]), r2(at[1]), r2(at[2]), r2(left),
+            nades.join(","), clouds.join(","), ev.join(",")
+        );
         for (i, p) in self.players.iter().enumerate().filter(|(_, p)| !p.is_bot) {
             let b = &p.sim.body;
             let me = format!(
-                "{{\"q\":{},\"b\":[{},{},{},{},{},{},{},{},{}],\"i\":{},\"hp\":{},\"ar\":{},\"m\":{},\"al\":{},\"fz\":{},\"bz\":{}}}}}",
+                "{{\"q\":{},\"b\":[{},{},{},{},{},{},{},{},{}],\"i\":{},\"hp\":{},\"ar\":{},\"m\":{},\"al\":{},\"fz\":{},\"bz\":{},\"u\":{},\"cu\":{}}}}}",
                 p.last_seq, b.x, b.y, b.z, b.vx, b.vy, b.vz, b.g as u8, b.c as u8, b.jh as u8, pack_inv(&p.sim.inv),
-                p.hp, p.armor, p.money, p.alive as u8, p.sim.frozen as u8, self.can_buy(i) as u8
+                p.hp, p.armor, p.money, p.alive as u8, p.sim.frozen as u8, self.can_buy(i) as u8, r3(p.using),
+                self.use_time(i).is_some() as u8
             );
             p.send(&format!("{s}{me}"));
         }
@@ -691,10 +1101,14 @@ fn v2(v: [f64; 3]) -> String {
 }
 fn pack_inv(inv: &Inventory) -> String {
     let am = |a: &Option<Ammo>| a.map_or("0".into(), |a| format!("[\"{}\",{},{}]", a.id.def().id, a.mag, a.res));
-    let cur = if inv.cur == Slot::P { "p" } else { "s" };
+    let cur = match inv.cur {
+        Slot::P => "p",
+        Slot::S => "s",
+        Slot::K => "k",
+    };
     format!(
-        "[\"{cur}\",{},{},{:.4},{:.4},{:.5},{},{},{}]",
-        am(&inv.p), am(&inv.s), inv.cd, inv.rl, inv.sa, inv.sc as u8, inv.fh as u8, inv.ah as u8
+        "[\"{cur}\",{},{},{:.4},{:.4},{:.5},{},{},{},{},{},{}]",
+        am(&inv.p), am(&inv.s), inv.cd, inv.rl, inv.sa, inv.sc as u8, inv.fh as u8, inv.ah as u8, inv.frag, inv.smoke, inv.kit as u8
     )
 }
 
@@ -709,17 +1123,30 @@ mod tests {
         (g, id, rx)
     }
 
-    /// Играет матчи ботами и собирает итоги: раунды, убийства, победы команд, причины концов раунда.
-    fn play(seeds: std::ops::RangeInclusive<u64>) -> (i32, i32, [i32; 2]) {
-        let (mut ends, mut kills, mut wins) = (0, 0, [0; 2]);
+    /// Играет матчи ботами и считает, чем кончались раунды; последняя строка — всего убийств.
+    fn play(seeds: std::ops::Range<u64>) -> std::collections::BTreeMap<String, i32> {
+        let mut n = std::collections::BTreeMap::new();
         for seed in seeds {
-            let (mut g, _, rx) = game(seed * 7919);
-            let mut last = g.phase;
-            for _ in 0..60 * 60 * 35 {
+            let (mut g, id, rx) = game(seed * 7919);
+            // место живого игрока занимает бот, чтобы никто не стоял столбом
+            let me = g.idx(id).unwrap();
+            let mut brain = Bot::new(&mut g.rng);
+            brain.on_spawn(&mut g, me);
+            g.players[me].bot = Some(Box::new(brain));
+            for _ in 0..60 * 60 * 40 {
                 g.tick();
-                rx.try_iter().for_each(drop);
-                ends += (g.phase != last && matches!(g.phase, Phase::End | Phase::Over)) as i32;
-                last = g.phase;
+                if let Some(me) = g.idx(id).filter(|&i| g.players[i].alive && g.phase != Phase::Freeze) {
+                    if let Some(cmd) = g.with_bot(me, |b, g| b.think(g, me)) {
+                        g.step(me, &cmd);
+                    }
+                }
+                for m in rx.try_iter() {
+                    let m = String::from_utf8_lossy(&m).into_owned();
+                    if let Some(r) = m.split("\"reason\":\"").nth(1).and_then(|r| r.split('"').next()) {
+                        *n.entry(r.to_string()).or_insert(0) += 1;
+                    }
+                    *n.entry("убийств".into()).or_insert(0) += m.matches("\"e\":\"kill\"").count() as i32;
+                }
                 for p in g.players.iter().filter(|p| p.alive) {
                     let b = &p.sim.body;
                     assert!(b.x.is_finite() && b.y > -1.0 && b.y < 12.0 && b.x.abs() < 37.0 && b.z.abs() < 49.0, "{} улетел: {b:?}", p.name);
@@ -729,27 +1156,31 @@ mod tests {
                 }
             }
             assert_eq!(g.phase, Phase::Over, "матч не закончился");
-            kills += g.players.iter().map(|p| p.kills).sum::<i32>();
-            wins = [wins[0] + g.score[0], wins[1] + g.score[1]];
         }
-        (ends, kills, wins)
+        n
     }
 
     #[test]
     fn bots_play_whole_matches() {
-        let (ends, kills, _) = play(1..=2);
-        assert!(kills > ends * 4, "боты почти не воюют: {kills} убийств за {ends} раундов");
+        let n = play(1..3);
+        let kills = n["убийств"];
+        let rounds: i32 = n.values().sum::<i32>() - kills;
+        assert!(rounds >= 16 && kills > rounds * 4, "боты почти не воюют: {n:?}");
+        assert!(["заряд взорван", "заряд обезврежен"].iter().any(|r| n.contains_key(*r)), "боты не трогают заряд: {n:?}");
     }
     /// Баланс сторон на большой выборке: cargo test --release balance -- --ignored --nocapture
     #[test]
     #[ignore]
     fn balance() {
-        let t: Vec<_> = (0..8).map(|n| std::thread::spawn(move || play(n * 10 + 1..=n * 10 + 10))).collect();
-        let (mut e, mut k, mut w) = (0, 0, [0; 2]);
-        for (e1, k1, w1) in t.into_iter().map(|t| t.join().unwrap()) {
-            (e, k, w) = (e + e1, k + k1, [w[0] + w1[0], w[1] + w1[1]]);
+        let t: Vec<_> = (0..8).map(|k| std::thread::spawn(move || play(k * 5 + 1..k * 5 + 6))).collect();
+        let mut n = std::collections::BTreeMap::new();
+        for (k, v) in t.into_iter().flat_map(|t| t.join().unwrap()) {
+            *n.entry(k).or_insert(0) += v;
         }
-        println!("раундов {e}, убийств на раунд {:.2}, налётчики выигрывают {:.0} %", k as f64 / e as f64, 100.0 * w[0] as f64 / (w[0] + w[1]) as f64);
+        let kills = n["убийств"];
+        let rounds: i32 = n.values().sum::<i32>() - kills;
+        let raid: i32 = ["заряд взорван", "охрана уничтожена"].iter().filter_map(|r| n.get(*r)).sum();
+        println!("раундов {rounds}, убийств на раунд {:.2}, налётчики выигрывают {} %, {n:?}", kills as f64 / rounds as f64, 100 * raid / rounds);
     }
 
     #[test]
@@ -788,6 +1219,144 @@ mod tests {
         }
         let run = (g.players[g.idx(id).unwrap()].sim.body.z - z0).abs();
         assert!(run < 5.2 * 1.35, "за секунду пробежал {run} м");
+    }
+
+    /// Прокручивает время до нужной фазы.
+    fn until(g: &mut Game, rx: &std::sync::mpsc::Receiver<Vec<u8>>, phase: Phase) {
+        for _ in 0..60 * 300 {
+            if g.phase == phase {
+                return;
+            }
+            g.tick();
+            rx.try_iter().for_each(drop);
+        }
+        panic!("фаза {phase:?} не наступила, сейчас {:?}", g.phase);
+    }
+    /// Живой игрок против пустой охраны с одним безоружным соперником в дальнем углу.
+    fn duel(seed: u64) -> (Game, [i32; 2], [std::sync::mpsc::Receiver<Vec<u8>>; 2]) {
+        let (mut g, a, ra) = game(seed);
+        let (o, rb) = Out::sink();
+        let b = g.join(o, "Сторож", 1).unwrap();
+        g.size = 1;
+        g.fit();
+        g.start_match();
+        while g.phase != Phase::Live {
+            g.tick();
+            ra.try_iter().chain(rb.try_iter()).for_each(drop);
+        }
+        (g, [a, b], [ra, rb])
+    }
+    fn put(g: &mut Game, id: i32, p: P3, keys: u32) {
+        let i = g.idx(id).unwrap();
+        let q = &mut g.players[i];
+        q.sim.body = Body::new(p[0], p[1], p[2], 0.0);
+        let seq = q.last_queued + 1;
+        g.on_message(id, &Json::parse(&format!("{{\"t\":\"c\",\"c\":[[{seq},{keys},0,0,0]]}}")).unwrap());
+    }
+
+    #[test]
+    fn plant_defuse_and_blast() {
+        let (mut g, [a, b], _rx) = duel(11);
+        g.charge = Charge::Carried(a);
+        let (spot, far) = ([-10.0, 0.0, 15.0], [0.0, 0.0, 35.0]);
+        put(&mut g, b, far, 0);
+        // вне места заложить нельзя
+        put(&mut g, a, [0.0, 0.0, -30.0], key::USE);
+        (0..240).for_each(|_| g.tick());
+        assert_eq!(g.charge, Charge::Carried(a));
+        put(&mut g, a, spot, key::USE);
+        (0..170).for_each(|_| g.tick());
+        assert_eq!(g.phase, Phase::Live, "закладка заняла меньше трёх секунд");
+        (0..15).for_each(|_| g.tick());
+        assert!(g.phase == Phase::Planted && matches!(g.charge, Charge::Planted { site: 1, .. }));
+        // охрана обезвреживает за восемь секунд
+        put(&mut g, a, [0.0, 0.0, -42.0], 0);
+        put(&mut g, b, [spot[0] + 1.0, 0.0, spot[2]], key::USE);
+        (0..475).for_each(|_| g.tick());
+        assert_eq!(g.phase, Phase::Planted);
+        (0..10).for_each(|_| g.tick());
+        assert!(g.phase == Phase::End && g.score == [0, 1] && g.charge == Charge::None);
+
+        // второй раунд: никто не мешает, заряд взрывается и убивает того, кто рядом
+        while g.phase != Phase::Live {
+            g.tick();
+        }
+        g.charge = Charge::Carried(a);
+        put(&mut g, b, far, 0);
+        put(&mut g, a, spot, key::USE);
+        (0..185).for_each(|_| g.tick());
+        assert_eq!(g.phase, Phase::Planted);
+        (0..60 * 39).for_each(|_| g.tick());
+        assert!(g.phase == Phase::End && g.score == [1, 1]);
+        assert!(!g.players[g.idx(a).unwrap()].alive, "стоял на заряде и выжил");
+        assert!(g.players[g.idx(b).unwrap()].alive, "взрыв достал через полкарты");
+    }
+
+    #[test]
+    fn dropped_charge_is_picked_up() {
+        let (mut g, [a, b], _rx) = duel(12);
+        g.charge = Charge::Carried(a);
+        put(&mut g, a, [0.0, 0.0, -30.0], 0);
+        g.tick();
+        let i = g.idx(a).unwrap();
+        g.kill(i, Some(b), 0, false);
+        assert!(matches!(g.charge, Charge::Dropped(p) if p[2] < -29.0 && p[1].abs() < 0.1), "{:?}", g.charge);
+        g.players[i].alive = true;
+        g.phase = Phase::Live;
+        g.tick();
+        assert_eq!(g.charge, Charge::Carried(a));
+    }
+
+    #[test]
+    fn grenades_and_smoke() {
+        let (mut g, [a, b], _rx) = duel(13);
+        put(&mut g, a, [0.0, 0.0, -32.0], 0);
+        g.tick();
+        let (i, j) = (g.idx(a).unwrap(), g.idx(b).unwrap());
+        g.players[i].sim.inv.frag = 1;
+        g.players[i].sim.inv.smoke = 1;
+        // дым закрывает обзор и рассеивается
+        put(&mut g, a, [0.0, 0.0, -32.0], key::SMOKE);
+        (0..160).for_each(|_| g.tick());
+        assert_eq!((g.clouds.len(), g.players[i].sim.inv.smoke), (1, 0));
+        let c = g.clouds[0].p;
+        assert!(c[1] >= 0.0 && c[1] < 1.0, "шашка не на земле: {c:?}");
+        assert!(g.smoked([c[0] - 6.0, 1.6, c[2]], [c[0] + 6.0, 1.6, c[2]]) && !g.smoked([c[0] - 6.0, 1.6, c[2] + 9.0], [c[0] + 6.0, 1.6, c[2] + 9.0]));
+        (0..60 * 15).for_each(|_| g.tick());
+        assert!(g.clouds.is_empty());
+        // граната ранит врага рядом, но не того, кто за стеной
+        g.phase = Phase::Live;
+        g.phase_t = 60.0;
+        for (at, hurt) in [([3.0, 0.0, -30.0], true), ([3.0, 0.0, -37.5], false)] {
+            put(&mut g, b, at, 0);
+            g.players[j].hp = 100;
+            g.players[j].armor = 0;
+            g.tick();
+            g.blast([5.0, 0.1, -31.0], 7.0, 120.0, Some((a, 0)), BY_FRAG);
+            assert_eq!(g.players[j].hp < 100, hurt, "{at:?}: {}", g.players[j].hp);
+        }
+    }
+
+    #[test]
+    fn sides_swap_and_host_settings() {
+        let (mut g, id, rx) = game(21);
+        until(&mut g, &rx, Phase::Live);
+        (g.round, g.score) = (HALF, [5, 2]);
+        g.end_round(Some(0), "проверка");
+        until(&mut g, &rx, Phase::Freeze);
+        assert_eq!((g.score, g.players[g.idx(id).unwrap()].team), ([2, 6], 1));
+        assert_eq!([0, 1].map(|t| g.count(t, |_| true)), [5, 5]);
+        // без ботов соперника нет: разминка с возрождением, потом матч заново
+        g.on_message(id, &Json::parse(r#"{"t":"host","size":0,"diff":9}"#).unwrap());
+        assert_eq!((g.phase, g.players.len(), g.diff), (Phase::Warm, 1, 2));
+        let i = g.idx(id).unwrap();
+        g.kill(i, None, BY_CHARGE, false);
+        (0..130).for_each(|_| g.tick());
+        assert!(g.players[i].alive);
+        g.on_message(id, &Json::parse(r#"{"t":"host","size":3}"#).unwrap());
+        assert_eq!((g.phase, g.players.len(), g.round), (Phase::Freeze, 6, 1));
+        g.leave(id);
+        assert_eq!((g.phase, g.players.len()), (Phase::Waiting, 6));
     }
 
     #[test]

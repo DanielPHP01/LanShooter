@@ -36,6 +36,12 @@ pub mod key {
     pub const ALT: u32 = 512;
     pub const W1: u32 = 1024;
     pub const W2: u32 = 2048;
+    pub const W3: u32 = 4096;
+    /// Бросить гранату и дымовую шашку.
+    pub const FRAG: u32 = 8192;
+    pub const SMOKE: u32 = 16384;
+    /// Заложить или обезвредить заряд.
+    pub const USE: u32 = 32768;
 }
 
 #[derive(Clone, Copy, Debug, Default)]

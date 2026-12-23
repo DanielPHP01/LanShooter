@@ -1,7 +1,7 @@
 //! Интерфейс поверх игры: здоровье, патроны, деньги, счёт, лента убийств, таблица, закупка.
 //! Страница меняется, только когда значение действительно изменилось.
 use crate::sys::*;
-use osobnyak_core::weapons::{Inventory, Wpn, AMMO_PRICE, ARMOR_PRICE};
+use osobnyak_core::weapons::*;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -33,6 +33,12 @@ pub struct View<'a> {
     pub can_buy: bool,
     pub spread: f64,
     pub scoped: bool,
+    pub team: usize,
+    /// Несёт заряд.
+    pub carry: bool,
+    /// Доля закладки или обезвреживания.
+    pub using: f64,
+    pub hint: &'a str,
 }
 
 /// Имена приходят от других игроков: в HTML только обезвреженными.
@@ -56,13 +62,25 @@ pub struct BuyItem {
     pub name: &'static str,
     pub price: i32,
 }
-pub fn buy_list() -> Vec<BuyItem> {
+pub fn buy_list(team: usize) -> Vec<BuyItem> {
     let gun = |w: Wpn| BuyItem { id: w.def().id, name: w.def().name, price: w.def().price };
-    vec![
-        gun(Wpn::Smg), gun(Wpn::Rifle), gun(Wpn::Sniper),
-        BuyItem { id: "armor", name: "Бронежилет с каской", price: ARMOR_PRICE },
-        BuyItem { id: "ammo", name: "Запасные патроны", price: AMMO_PRICE },
-    ]
+    let item = |id, name, price| BuyItem { id, name, price };
+    let mut l = vec![
+        gun(Wpn::Smg), gun(Wpn::Shotgun), gun(Wpn::Rifle), gun(Wpn::Sniper), item("armor", "Бронежилет с каской", ARMOR_PRICE),
+        item("ammo", "Запасные патроны", AMMO_PRICE), item("frag", "Граната (G)", FRAG_PRICE), item("smoke", "Дымовая шашка (F)", SMOKE_PRICE),
+    ];
+    if team == 1 {
+        l.push(item("kit", "Набор для разминирования", KIT_PRICE));
+    }
+    l
+}
+/// Чем убили: оружие или то, что взорвалось.
+fn weapon_name(code: i32) -> &'static str {
+    match code {
+        6 => "граната",
+        7 => "заряд",
+        _ => Wpn::from_code(code).map_or("?", |w| w.def().short),
+    }
 }
 
 #[derive(Default)]
@@ -96,6 +114,11 @@ impl Hud {
             ui_text(id, v);
         }
     }
+    pub fn value(&mut self, id: &str, v: &str) {
+        if self.changed(&format!("{id}="), v) {
+            ui_value(id, v);
+        }
+    }
     fn html(&mut self, id: &str, v: &str) {
         if self.changed(id, v) {
             ui_html(id, v);
@@ -120,8 +143,26 @@ impl Hud {
         self.text("mag", &a.map_or("-".into(), |a| a.mag.to_string()));
         self.text("res", &a.map_or("-".into(), |a| a.res.to_string()));
         self.text("wname", &format!("{}{}", s.inv.def().name, if s.inv.rl > 0.0 { " — перезарядка" } else { "" }));
+        let mut gear = Vec::new();
+        if s.inv.frag > 0 {
+            gear.push(format!("G граната ×{}", s.inv.frag));
+        }
+        if s.inv.smoke > 0 {
+            gear.push(format!("F дым ×{}", s.inv.smoke));
+        }
+        if s.inv.kit {
+            gear.push("набор сапёра".into());
+        }
+        if s.carry {
+            gear.push("ЗАРЯД".into());
+        }
+        self.text("gear", &gear.join(" · "));
+        self.text("hint", s.hint);
+        self.class("use", "hidden", s.using <= 0.0);
+        self.style("use", "--p", &format!("{:.0}%", s.using * 100.0));
         let t = s.phase_t.max(0.0).ceil() as i32;
-        self.text("timer", &if s.phase == "waiting" { "—".into() } else { format!("{}:{:02}", t / 60, t % 60) });
+        self.class("timer", "fuse", s.phase == "planted");
+        self.text("timer", &if s.phase == "warm" { "разминка".into() } else if s.phase == "waiting" { "—".into() } else { format!("{}:{:02}", t / 60, t % 60) });
         self.class("timer", "frz", s.phase == "freeze");
         for i in 0..2 {
             self.text(["sc0", "sc1"][i], &s.score[i].to_string());
@@ -147,9 +188,9 @@ impl Hud {
             self.html(id, &h);
         }
         if self.buy_open && !s.can_buy {
-            self.toggle_buy(false, 0);
+            self.toggle_buy(false, 0, s.team);
         } else if self.buy_open {
-            self.draw_buy(s.money);
+            self.draw_buy(s.money, s.team);
         }
     }
 
@@ -165,14 +206,14 @@ impl Hud {
         self.hurt_t = 0.6;
     }
     /// Строка ленты: кто, чем, кого. killer: None — без убийцы.
-    pub fn kill(&mut self, killer: Option<(&str, usize)>, victim: (&str, usize), w: Option<Wpn>, hs: bool, mine: bool) {
+    pub fn kill(&mut self, killer: Option<(&str, usize)>, victim: (&str, usize), code: i32, hs: bool, mine: bool) {
         let mut h = format!("<div{}>", if mine { " class=\"me\"" } else { "" });
         if let Some((n, t)) = killer {
             let _ = write!(h, "<span class=\"c{t}\">{}</span>", esc(n));
         }
         let _ = write!(
             h, "<span class=\"w\">[{}{}]</span><span class=\"c{}\">{}</span></div>",
-            w.map_or("?", |w| w.def().short), if hs { " ⦿" } else { "" }, victim.1, esc(victim.0)
+            weapon_name(code), if hs { " ⦿" } else { "" }, victim.1, esc(victim.0)
         );
         self.feed.push((h, 6.0));
         if self.feed.len() > 6 {
@@ -180,7 +221,13 @@ impl Hud {
         }
     }
     pub fn note(&mut self, text: &str) {
-        self.notes.push((format!("<div>{}</div>", esc(text)), 7.0));
+        self.line(format!("<div>{}</div>", esc(text)));
+    }
+    pub fn say(&mut self, name: &str, team: usize, text: &str) {
+        self.line(format!("<div><span class=\"c{team}\">{}:</span> {}</div>", esc(name), esc(text)));
+    }
+    fn line(&mut self, html: String) {
+        self.notes.push((html, 9.0));
         if self.notes.len() > 6 {
             self.notes.remove(0);
         }
@@ -212,16 +259,16 @@ impl Hud {
         self.html("board", &h);
     }
 
-    pub fn toggle_buy(&mut self, on: bool, money: i32) {
+    pub fn toggle_buy(&mut self, on: bool, money: i32, team: usize) {
         self.buy_open = on;
         self.class("buy", "hidden", !on);
         if on {
-            self.draw_buy(money);
+            self.draw_buy(money, team);
         }
     }
-    fn draw_buy(&mut self, money: i32) {
+    fn draw_buy(&mut self, money: i32, team: usize) {
         let mut h = format!("<h3>Закупка — ${money}</h3>");
-        for (n, i) in buy_list().iter().enumerate() {
+        for (n, i) in buy_list(team).iter().enumerate() {
             let _ = write!(
                 h, "<div class=\"it {}\" data-ui=\"buy:{}\"><span><span class=\"k\">{}</span>{}</span><span>${}</span></div>",
                 if money < i.price { "no" } else { "" }, i.id, n + 1, i.name, i.price

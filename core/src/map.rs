@@ -223,6 +223,22 @@ pub struct Map {
     pub routes: Vec<Vec<[f64; 3]>>,
     /// Точки обороны охраны: где стоять и куда смотреть.
     pub holds: Vec<Hold>,
+    /// Места для заряда, оба на первом этаже.
+    pub sites: [Site; 2],
+}
+
+pub struct Site {
+    pub letter: &'static str,
+    pub name: &'static str,
+    /// «где»: для сообщений.
+    pub at: &'static str,
+    pub zone: Rect,
+}
+impl Map {
+    /// На каком месте для заряда стоит игрок.
+    pub fn site_at(&self, p: [f64; 3]) -> Option<usize> {
+        self.sites.iter().position(|s| p[1] < 2.0 && s.zone.has(p[0], p[2]))
+    }
 }
 
 #[rustfmt::skip]
@@ -484,6 +500,10 @@ pub fn mansion() -> Map {
             h([14.0, 4.2, -7.2], [10.0, 0.0, -25.0]),
             h([3.0, 0.0, 10.5], [0.0, 1.0, -6.0]),
             h([12.0, 0.0, 15.0], [21.0, 1.0, 15.0]),
+        ],
+        sites: [
+            Site { letter: "А", name: "библиотека", at: "в библиотеке", zone: Rect { x0: 9.5, z0: -3.6, x1: 20.5, z1: 2.4 } },
+            Site { letter: "Б", name: "кухня", at: "на кухне", zone: Rect { x0: -20.5, z0: 7.0, x1: -8.0, z1: 18.5 } },
         ],
     }
 }

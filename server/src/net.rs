@@ -44,10 +44,15 @@ pub struct Files {
     pub embedded: Vec<(&'static str, &'static str, Arc<[u8]>)>,
     /// Папка для разработки клиента: файлы оттуда важнее встроенных.
     pub www: Option<PathBuf>,
+    /// Ответ на /info.json: адреса сервера на этот момент.
+    pub info: Box<dyn Fn() -> String + Send + Sync>,
 }
 impl Files {
     fn get(&self, path: &str) -> Option<(&'static str, Arc<[u8]>)> {
         let path = if path == "/" { "/index.html" } else { path };
+        if path == "/info.json" {
+            return Some((mime(path), (self.info)().into_bytes().into()));
+        }
         if let Some(root) = &self.www {
             // только простые имена: ни «..», ни дисков, ни обратных косых
             let safe = path.split('/').skip(1).all(|s| !s.is_empty() && !s.starts_with('.') && !s.contains(['\\', ':']));

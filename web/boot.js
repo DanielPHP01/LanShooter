@@ -196,7 +196,7 @@ const system = {
     if (!on) { if (document.pointerLockElement) document.exitPointerLock(); return; }
     // без ускорения мыши, если браузер умеет
     const r = canvas.requestPointerLock({ unadjustedMovement: true });
-    if (r && r.catch) r.catch(() => { const q = canvas.requestPointerLock(); if (q && q.catch) q.catch(() => {}); });
+    if (r && r.catch) r.catch(() => { const q = canvas.requestPointerLock(); if (q && q.catch) q.catch(() => wasm.lock_changed(0)); }); // отказ: покажется пауза с кнопкой
   },
 };
 
@@ -205,6 +205,7 @@ function listen() {
   const typing = () => document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   addEventListener('keydown', (e) => {
     if (document.activeElement === $('say')) {
+      if (e.repeat && e.key === 'Enter') return; // Enter, которым открыли чат, ещё не отпустили
       if (e.code === 'Enter' || e.code === 'NumpadEnter') pass(wasm.ui_event, 'say=' + $('say').value);
       else if (e.code === 'Escape') pass(wasm.ui_event, 'say=');
       return;

@@ -47,16 +47,23 @@ button { font: inherit; cursor: pointer; }
 #top .sc small { font-size: 11px; color: #ccc; letter-spacing: 2px; }
 #top .t0 { border-color: #d0573e; } #top .t1 { border-color: #3f8be0; }
 #timer { font-size: 30px; padding: 6px 14px; background: rgba(0,0,0,.55); min-width: 100px; text-align: center; }
-#timer.frz { color: #ffd166; }
+#timer.frz { color: #ffd166; } #timer.fuse { color: #ff6a4d; }
 
 #feed { position: absolute; top: 12px; right: 14px; width: 380px; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 14px; }
 #feed div { background: rgba(0,0,0,.5); padding: 3px 8px; white-space: nowrap; }
 #feed .me { outline: 1px solid #f3d9a4; }
 .c0 { color: #ff8a6e; } .c1 { color: #7fb8ff; }
 #feed .w { color: #ddd; padding: 0 6px; font-size: 12px; }
-#notes { position: absolute; left: 14px; bottom: 120px; font-size: 13px; display: flex; flex-direction: column; gap: 3px; color: #e9e1c8; }
+#notes { position: absolute; left: 14px; bottom: 124px; max-width: 46vw; font-size: 13px; display: flex; flex-direction: column; gap: 3px; color: #e9e1c8; }
 #center { position: absolute; top: 26%; left: 0; right: 0; text-align: center; font-size: 34px; letter-spacing: 1px; }
 #center small { display: block; font-size: 18px; color: #ddd; margin-top: 6px; }
+#hint { position: absolute; bottom: 150px; left: 0; right: 0; text-align: center; font-size: 17px; color: #ffd166; }
+#use { position: absolute; bottom: 128px; left: 50%; width: 260px; margin-left: -130px; height: 10px; background: rgba(0,0,0,.6); border: 1px solid #000; }
+#use i { display: block; height: 100%; width: var(--p, 0%); background: #ffd166; }
+#gear { font-size: 14px; color: #ffd166; margin-bottom: 4px; }
+#say { position: fixed; left: 14px; bottom: 210px; width: min(460px, 80vw); z-index: 15; background: rgba(10,13,18,.9); }
+#host { margin: 14px 0; padding: 10px 14px; background: #151b22; border: 1px solid #3b4654; }
+#host label { margin: 8px 0; } #host .team { width: 100%; }
 #spec { position: absolute; bottom: 90px; left: 0; right: 0; text-align: center; font-size: 18px; color: #ddd; }
 
 #bl { position: absolute; left: 16px; bottom: 16px; display: flex; gap: 16px; }
