@@ -1,13 +1,13 @@
 """
-Модели «Особняк 5×5» из Blender: бойцы по частям, оружие и руки для вида от первого лица.
+Бойцы «Особняк 5×5» из Blender, по частям. Оружие и руки от первого лица строит сам клиент: client/src/guns.rs.
 Всё процедурно, кодом: скачанных ассетов нет.
 
 Соглашения: Z вверх, +Y вперёд. Каждая деталь нарисована относительно своего сустава в игре:
 таз (0,0,0), голова (0,0,1.46), плечи (0,0,1.36), ноги (±0.11,0,0.85). Экспорт в glTF переводит оси:
 вперёд становится -Z, вверх +Y, как в three.js.
 
-Запуск на Mac mini в корне проекта:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tools/blender/make_assets.py -- client/assets tools/out/preview
+Запуск в корне проекта:
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tools/blender/make_assets.py -- web tools/out/preview
 """
 import bmesh
 import bpy
@@ -17,7 +17,7 @@ import sys
 from mathutils import Vector
 
 ARGS = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
-OUT = ARGS[0] if ARGS else 'client/assets'
+OUT = ARGS[0] if ARGS else 'web'
 PREVIEW = ARGS[1] if len(ARGS) > 1 else None
 os.makedirs(OUT, exist_ok=True)
 
@@ -138,10 +138,6 @@ class Part:
 
 # ---------- палитра ----------
 SKIN = material('skin', (0.80, 0.60, 0.46), 0.6)
-METAL = material('gunmetal', (0.34, 0.35, 0.38), 0.35, 0.8)
-DARK = material('dark_polymer', (0.13, 0.13, 0.14), 0.5, 0.2)
-WOOD = material('walnut', (0.42, 0.25, 0.12), 0.55)
-GRIP = material('grip', (0.17, 0.13, 0.10), 0.7)
 TEAM = {
     0: dict(jacket=(0.40, 0.33, 0.20), pants=(0.25, 0.24, 0.21), boots=(0.13, 0.10, 0.08), vest=(0.30, 0.27, 0.18),
             cap=(0.62, 0.12, 0.08), visor=(0.10, 0.10, 0.10), helmet=(0.20, 0.18, 0.14)),
@@ -150,8 +146,6 @@ TEAM = {
 }
 MAT = {t: {k: material(f't{t}_{k}', v, 0.8 if k not in ('helmet', 'visor') else 0.45) for k, v in c.items()}
        for t, c in TEAM.items()}
-# Y руки левой на оружии: пистолет — за рукоять, остальные — за цевьё
-LEFT_HAND_Y = [0.0, 0.13, 0.06, 0.14]
 
 
 # ---------- бойцы ----------
@@ -207,80 +201,6 @@ def part_arms(t):
         p.sphere(elbow, 0.066, M['jacket'])
         p.tube(elbow, hand, 0.06, M['jacket'], r2=0.05)
         p.sphere(hand, 0.046, SKIN)
-    return p
-
-
-# ---------- оружие: origin в рукояти, ствол вдоль +Y ----------
-def part_pistol():
-    p = Part('wpn_pistol')
-    p.rbox((0, 0.1, 0.035), (0.04, 0.2, 0.045), METAL, r=0.012)
-    p.tube((0, 0.2, 0.035), (0, 0.235, 0.035), 0.011, DARK)
-    p.rbox((0, 0.04, 0.0), (0.034, 0.12, 0.03), METAL, r=0.01)
-    p.rbox((0, -0.01, -0.06), (0.036, 0.05, 0.12), GRIP, r=0.012)
-    return p
-
-
-def part_smg():
-    p = Part('wpn_smg')
-    p.rbox((0, 0.14, 0.02), (0.05, 0.24, 0.08), METAL, r=0.015)
-    p.tube((0, 0.26, 0.02), (0, 0.44, 0.02), 0.011, METAL)
-    p.tube((0, 0.44, 0.02), (0, 0.47, 0.02), 0.016, DARK)
-    p.rbox((0, 0.34, 0.0), (0.056, 0.14, 0.07), DARK, r=0.02)
-    p.rbox((0, 0.10, -0.12), (0.034, 0.05, 0.18), METAL, r=0.01)
-    p.rbox((0, -0.01, -0.08), (0.036, 0.05, 0.13), GRIP, r=0.012)
-    p.tube((0, -0.03, 0.02), (0, -0.14, 0.02), 0.018, METAL)
-    p.rbox((0, 0.3, 0.08), (0.02, 0.03, 0.03), METAL, r=0.006)
-    return p
-
-
-def part_rifle():
-    p = Part('wpn_rifle')
-    p.rbox((0, -0.30, 0.0), (0.06, 0.36, 0.11), WOOD, r=0.02)
-    p.rbox((0, -0.24, 0.075), (0.05, 0.22, 0.03), WOOD, r=0.01)
-    p.rbox((0, 0.05, 0.02), (0.06, 0.26, 0.09), METAL, r=0.015)
-    p.tube((0, 0.18, 0.02), (0, 0.70, 0.02), 0.012, METAL)
-    p.tube((0, 0.70, 0.02), (0, 0.82, 0.02), 0.016, DARK)
-    p.rbox((0, 0.42, 0.0), (0.07, 0.32, 0.08), WOOD, r=0.02)
-    p.rbox((0, 0.06, -0.12), (0.045, 0.06, 0.2), METAL, r=0.012)
-    p.rbox((0, -0.03, -0.10), (0.045, 0.05, 0.13), WOOD, r=0.012)
-    p.rbox((0, 0.6, 0.08), (0.02, 0.03, 0.04), METAL, r=0.006)
-    p.rbox((0, 0.12, 0.12), (0.03, 0.14, 0.05), DARK, r=0.01)
-    return p
-
-
-def part_sniper():
-    p = Part('wpn_sniper')
-    p.rbox((0, -0.36, 0.0), (0.065, 0.44, 0.13), WOOD, r=0.025)
-    p.rbox((0, -0.30, 0.09), (0.06, 0.26, 0.03), WOOD, r=0.01)
-    p.rbox((0, 0.02, 0.03), (0.06, 0.24, 0.1), METAL, r=0.015)
-    p.sphere((0.065, -0.02, 0.05), 0.014, DARK)
-    p.tube((0, 0.14, 0.03), (0, 0.78, 0.03), 0.018, METAL)
-    p.tube((0, 0.78, 0.03), (0, 0.95, 0.03), 0.014, DARK)
-    p.tube((0, 0.02, 0.15), (0, 0.34, 0.15), 0.03, DARK)
-    p.rbox((0, 0.1, 0.1), (0.03, 0.04, 0.05), DARK, r=0.008)
-    p.rbox((0, 0.26, 0.1), (0.03, 0.04, 0.05), DARK, r=0.008)
-    p.rbox((0, 0.1, -0.1), (0.04, 0.05, 0.12), METAL, r=0.01)
-    p.rbox((0, -0.03, -0.10), (0.045, 0.05, 0.13), WOOD, r=0.012)
-    return p
-
-
-def part_vm_arms(t, w):
-    """Руки для вида от первого лица под оружие w. Правая — на рукояти (origin), левая — на цевье/рукояти."""
-    p = Part(f'vm_t{t}_arms_w{w}')
-    M = MAT[t]
-    E, H = (0.22, -0.32, -0.22), (0.02, -0.02, -0.03)
-    mid = tuple(E[i] + (H[i] - E[i]) * 0.45 for i in range(3))
-    p.sphere(E, 0.06, M['jacket'])
-    p.tube(E, mid, 0.058, M['jacket'], r2=0.05)
-    p.tube(mid, H, 0.038, SKIN)
-    p.sphere(H, 0.04, SKIN)
-    E2 = (-0.24, -0.25, -0.2)
-    H2 = (-0.03, LEFT_HAND_Y[w], -0.03)
-    mid2 = tuple(E2[i] + (H2[i] - E2[i]) * 0.5 for i in range(3))
-    p.sphere(E2, 0.058, M['jacket'])
-    p.tube(E2, mid2, 0.055, M['jacket'], r2=0.05)
-    p.tube(mid2, H2, 0.036, SKIN)
-    p.sphere(H2, 0.04, SKIN)
     return p
 
 
@@ -348,8 +268,6 @@ def preview(folder):
         render(os.path.join(folder, f'actor_t{t}.png'), copies, (2.4, 2.9, 1.25), (0, 0, 0.92), res=(700, 1000), lens=45)
         for n in copies:
             bpy.data.objects.remove(bpy.data.objects[n], do_unlink=True)
-    for w, wname in enumerate(['wpn_pistol', 'wpn_smg', 'wpn_rifle', 'wpn_sniper']):
-        render(os.path.join(folder, f'vm_w{w}.png'), [wname, f'vm_t1_arms_w{w}'], (0.35, -0.95, 0.28), (0.0, 0.35, 0.0), res=(900, 600), lens=50)
     print('превью в', folder)
 
 
@@ -359,10 +277,7 @@ def main():
     for t in (0, 1):
         for fn in (part_leg, part_torso, part_head, part_arms):
             actor_names.append(fn(t).build().name)
-    weapon_names = [fn().build().name for fn in (part_pistol, part_smg, part_rifle, part_sniper)]
-    weapon_names += [part_vm_arms(t, w).build().name for t in (0, 1) for w in range(4)]
     export(actor_names, os.path.join(OUT, 'actors.glb'))
-    export(weapon_names, os.path.join(OUT, 'weapons.glb'))
     if PREVIEW:
         preview(PREVIEW)
 

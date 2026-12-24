@@ -3,7 +3,7 @@ use crate::m4::{Camera, M4};
 use crate::models::{Models, Part, STRIDE};
 use crate::sys::*;
 use osobnyak_core::map::{Map, Mat, MATS};
-use osobnyak_core::mapgeom::Geometry;
+use osobnyak_core::mapgeom::{Geometry, Probe};
 use osobnyak_core::{hypot3, textures};
 
 const FOG: &str = "
@@ -12,18 +12,33 @@ vec3 fog(vec3 c, float d) { return mix(c, fogc, smoothstep(48.0, 250.0, d)); }
 ";
 const FOG_COLOR: [f32; 3] = [0.8, 0.83, 0.84];
 
+/// Вспышки выстрелов и взрывов: до четырёх точечных источников на кадр. nl — сколько их сейчас.
+const LIGHTS: &str = "
+uniform vec3 lp[4], lc[4]; uniform float lr[4], nl;
+vec3 tone(vec3 c) { return mix(c, 0.7 + 0.8 * (1.0 - exp(-(c - 0.7) / 0.8)), step(0.7, c)); }
+";
+const MAX_LIGHTS: usize = 4;
+
 const WORLD_VS: &str = "
 layout(location=0) in vec3 p; layout(location=1) in vec2 uv; layout(location=2) in vec3 col; layout(location=3) in float lay;
-uniform mat4 vp; out vec2 v_uv; out vec3 v_col; out float v_lay; out float v_d;
-void main() { gl_Position = vp * vec4(p, 1.0); v_uv = uv; v_col = col * 1.638375; v_lay = lay; v_d = gl_Position.w; }";
+uniform mat4 vp; out vec2 v_uv; out vec3 v_col, v_p; out float v_lay; out float v_d;
+void main() { gl_Position = vp * vec4(p, 1.0); v_uv = uv; v_p = p; v_col = col * 1.638375; v_lay = lay; v_d = gl_Position.w; }";
 const WORLD_FS: &str = "
 precision highp sampler2DArray;
-in vec2 v_uv; in vec3 v_col; in float v_lay; in float v_d; out vec4 o;
+in vec2 v_uv; in vec3 v_col, v_p; in float v_lay; in float v_d; out vec4 o;
 uniform sampler2DArray tex; uniform float alpha; uniform float time;
 void main() {
   vec2 uv = v_uv;
   if (alpha < 1.0) uv += 0.04 * vec2(sin(time + v_uv.y * 9.0), cos(time * 0.8 + v_uv.x * 9.0));
-  o = vec4(fog(texture(tex, vec3(uv, floor(v_lay + 0.5))).rgb * v_col, v_d), alpha);
+  vec3 l = v_col;
+  if (nl > 0.0) {
+    vec3 n = normalize(cross(dFdx(v_p), dFdy(v_p)));
+    for (int i = 0; i < int(nl); i++) {
+      vec3 d = lp[i] - v_p; float q = length(d), a = max(0.0, 1.0 - q / lr[i]);
+      l += lc[i] * a * a * max(0.15, dot(n, d) / max(q, 0.01));
+    }
+  }
+  o = vec4(fog(texture(tex, vec3(uv, floor(v_lay + 0.5))).rgb * l, v_d), alpha);
 }";
 
 const SKY_VS: &str = "
@@ -51,16 +66,54 @@ void main() {
 }";
 
 const MODEL_VS: &str = "
-layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 col;
-uniform mat4 vp, m; uniform vec3 sun; out vec3 v_col; out float v_d;
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 col;
+uniform mat4 vp, m; out vec3 v_col, v_n, v_w, v_o; out float v_d; flat out int v_m;
 void main() {
-  vec3 w = normalize(mat3(m) * n);
-  gl_Position = vp * (m * vec4(p, 1.0));
-  v_col = col * (0.9 + 0.2 * w.y + 0.2 * dot(w, sun)); v_d = gl_Position.w;
+  vec4 w = m * vec4(p, 1.0); gl_Position = vp * w;
+  v_w = w.xyz; v_n = mat3(m) * n; v_o = p; v_col = col.rgb; v_m = int(col.a * 255.0 + 0.5); v_d = gl_Position.w;
 }";
+/// Свет на бойцах и оружии считается в каждой точке: рассеянный сверху и снизу, солнце, вспышки, блики.
+/// Рисунок поверхности (волокна дерева, насечка, ткань) — от места на модели, поэтому текстур нет.
 const MODEL_FS: &str = "
-in vec3 v_col; in float v_d; out vec4 o; uniform float light;
-void main() { o = vec4(fog(v_col * light, v_d), 1.0); }";
+in vec3 v_col, v_n, v_w, v_o; in float v_d; flat in int v_m; out vec4 o;
+uniform vec3 eye, up, sun, sunc, au, ad;
+// сила блика, резкость, отражение комнаты; порядок — как в models::mat
+const vec3 K[11] = vec3[11](vec3(0.03, 6.0, 0.0), vec3(0.6, 34.0, 0.26), vec3(0.2, 26.0, 0.07), vec3(0.2, 18.0, 0.07), vec3(0.1, 12.0, 0.02),
+  vec3(0.95, 60.0, 0.5), vec3(0.8, 44.0, 0.42), vec3(1.0, 160.0, 0.9), vec3(0.12, 14.0, 0.04), vec3(0.16, 14.0, 0.05), vec3(0.0));
+float h(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+float ns(vec3 x) {
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f); vec2 e = vec2(0, 1);
+  return mix(mix(mix(h(i), h(i + e.yxx), f.x), mix(h(i + e.xyx), h(i + e.yyx), f.x), f.y),
+             mix(mix(h(i + e.xxy), h(i + e.yxy), f.x), mix(h(i + e.xyy), h(i + e.yyy), f.x), f.y), f.z);
+}
+void main() {
+  if (v_m == 10) { o = vec4(fog(v_col, v_d), 1.0); return; }
+  vec3 k = K[v_m], c = v_col, n = normalize(v_n), v = normalize(eye - v_w);
+  // вблизи — рисунок материала, вдали он только рябит
+  float near = 1.0 - smoothstep(1.2, 3.5, v_d);
+  if (near > 0.0) {
+    float t = 1.0;
+    if (v_m == 1) { t = 0.86 + 0.28 * ns(vec3(v_o.xy * 260.0, v_o.z * 45.0)); k.x *= t * t; k.z *= t; }
+    else if (v_m == 2) { t = 0.58 + 0.34 * ns(vec3(v_o.x * 90.0, v_o.y * 150.0, v_o.z * 7.0)) + 0.5 * ns(vec3(v_o.x * 260.0, v_o.y * 420.0, v_o.z * 16.0)); }
+    else if (v_m == 8) { vec2 q = abs(fract(vec2(v_o.z + v_o.y, v_o.z - v_o.y) * 270.0) - 0.5); t = 0.5 + 1.5 * max(q.x, q.y) * 0.9; }
+    else if (v_m == 9) { t = 0.72 + 0.3 * ns(v_o * 170.0) + 0.26 * ns(v_o * 48.0); }
+    else if (v_m == 0) { t = 0.74 + 0.26 * ns(v_o * vec3(330.0)) + 0.26 * ns(v_o * 26.0); }
+    else if (v_m == 3) { t = 0.9 + 0.2 * ns(v_o * 380.0); }
+    c *= mix(1.0, t, near);
+  }
+  vec3 r = reflect(-v, n); float ry = dot(r, up);
+  vec3 l = mix(ad, au, 0.5 + 0.5 * dot(n, up)) + sunc * max(dot(n, sun), 0.0);
+  vec3 env = mix(ad * 0.5, au, smoothstep(-0.3, 0.4, ry)) + au * 1.1 * smoothstep(0.55, 0.95, ry);
+  float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0);
+  vec3 sp = sunc * 1.5 * k.x * pow(max(dot(r, sun), 0.0), k.y) + env * k.z * (0.6 + 1.4 * rim);
+  for (int i = 0; i < int(nl); i++) {
+    vec3 d = lp[i] - v_w; float q = length(d), a = max(0.0, 1.0 - q / lr[i]); d /= max(q, 0.01); a *= a;
+    l += lc[i] * a * (0.3 + 0.7 * max(dot(n, d), 0.0));
+    sp += lc[i] * a * k.x * pow(max(dot(r, d), 0.0), k.y);
+  }
+  if (v_m == 6) sp *= c * 1.4;
+  o = vec4(fog(c * tone(l) + sp, v_d), 1.0);
+}";
 
 const SPRITE_VS: &str = "
 layout(location=0) in vec3 p; layout(location=1) in vec3 uk; layout(location=2) in vec4 col;
@@ -138,6 +191,23 @@ impl Prog {
     fn v3(&self, n: &str, v: [f32; 3]) {
         gl_u3(self.at(n), v[0], v[1], v[2]);
     }
+    /// to переводит точку мира в систему, где считает шейдер.
+    fn lights(&self, list: &[Glow], to: impl Fn([f64; 3]) -> [f64; 3]) {
+        gl_u1(self.at("nl"), list.len().min(MAX_LIGHTS) as f32);
+        for (g, (p, r, c)) in list.iter().zip([("lp[0]", "lr[0]", "lc[0]"), ("lp[1]", "lr[1]", "lc[1]"), ("lp[2]", "lr[2]", "lc[2]"), ("lp[3]", "lr[3]", "lc[3]")]) {
+            self.v3(p, to(g.p).map(|v| v as f32));
+            self.v3(c, g.c);
+            gl_u1(self.at(r), g.r as f32);
+        }
+    }
+}
+
+/// Точечный свет: место, радиус, цвет с яркостью.
+#[derive(Clone, Copy, Debug)]
+pub struct Glow {
+    pub p: [f64; 3],
+    pub r: f64,
+    pub c: [f32; 3],
 }
 
 /// Кусок карты: его рисуем, только если коробка попала в кадр.
@@ -161,6 +231,8 @@ pub struct Gfx {
     chunks: Vec<Chunk>,
     water: (i32, i32),
     sun: [f32; 3],
+    /// Вспышки этого кадра, самые яркие первыми.
+    pub glows: Vec<Glow>,
     /// Для счётчика в отладке.
     pub calls: u32,
     pub tris: u32,
@@ -170,10 +242,11 @@ const CHUNK: f64 = 12.0;
 
 impl Gfx {
     pub fn new(map: &Map, geom: &Geometry, colors: &[u16], models: &Models) -> Gfx {
-        let fog = |fs: &str| format!("{FOG}{fs}");
-        let world = Prog::new(WORLD_VS, &fog(WORLD_FS), &["vp", "alpha", "time", "fogc"]);
+        let fog = |fs: &str| format!("{FOG}{LIGHTS}{fs}");
+        const GLOW: [&str; 13] = ["nl", "lp[0]", "lp[1]", "lp[2]", "lp[3]", "lc[0]", "lc[1]", "lc[2]", "lc[3]", "lr[0]", "lr[1]", "lr[2]", "lr[3]"];
+        let world = Prog::new(WORLD_VS, &fog(WORLD_FS), &[&["vp", "alpha", "time", "fogc"], &GLOW[..]].concat());
         let sky = Prog::new(SKY_VS, SKY_FS, &["rt", "up", "fw", "sun", "time"]);
-        let model = Prog::new(MODEL_VS, &fog(MODEL_FS), &["vp", "m", "sun", "light", "fogc"]);
+        let model = Prog::new(MODEL_VS, &fog(MODEL_FS), &[&["vp", "m", "sun", "fogc", "eye", "up", "sunc", "au", "ad"], &GLOW[..]].concat());
         let sprite = Prog::new(SPRITE_VS, SPRITE_FS, &["vp"]);
 
         // карта: вершины подряд, треугольники разложены по квадратам 12×12 м
@@ -225,7 +298,7 @@ impl Gfx {
         idx.extend(water);
         let world_vao = vao(&v, false, 28, &[(3, FLOAT, 0, 0), (2, FLOAT, 0, 12), (3, USHORT, 1, 20), (1, USHORT, 0, 26)], Some(&idx)).0;
 
-        let model_vao = vao(&models.verts, false, STRIDE, &[(3, FLOAT, 0, 0), (3, BYTE, 1, 12), (3, UBYTE, 1, 16)], Some(&models.idx)).0;
+        let model_vao = vao(&models.verts, false, STRIDE, &[(3, FLOAT, 0, 0), (3, BYTE, 1, 12), (4, UBYTE, 1, 16)], Some(&models.idx)).0;
         let (sprite_vao, sprite_buf) = vao(&[], true, 40, &[(3, FLOAT, 0, 0), (3, FLOAT, 0, 12), (4, FLOAT, 0, 24)], None);
 
         // текстуры рисуются сверху вниз, а координата v растёт вверх: переворачиваем строки
@@ -240,7 +313,7 @@ impl Gfx {
         let l = hypot3(map.sun_dir[0], map.sun_dir[1], map.sun_dir[2]);
         Gfx {
             world, sky, model, sprite, world_vao, model_vao, sprite_vao, sprite_buf, tex, chunks, water: water_at,
-            sun: map.sun_dir.map(|v| (v / l) as f32), calls: 0, tris: 0,
+            sun: map.sun_dir.map(|v| (v / l) as f32), glows: vec![], calls: 0, tris: 0,
         }
     }
 
@@ -289,6 +362,7 @@ impl Gfx {
         gl_u1(self.world.at("alpha"), alpha);
         gl_u1(self.world.at("time"), (time % 1000.0) as f32);
         self.world.v3("fogc", FOG_COLOR);
+        self.world.lights(&self.glows, |p| p);
     }
     pub fn water(&mut self, cam: &Camera, time: f64) {
         gl_state(1, 0, 1, 0);
@@ -296,19 +370,45 @@ impl Gfx {
         self.draw(self.water.0, self.water.1, true);
     }
 
-    /// Начинает рисование моделей; дальше — part() для каждой детали.
-    pub fn models(&mut self, vp: &M4, sun: Option<[f32; 3]>) {
+    /// Начинает рисование моделей; дальше — probe() для света и part() для каждой детали.
+    pub fn models(&mut self, cam: &Camera) {
+        self.use_models(&cam.vp);
+        self.model.v3("eye", cam.p.map(|v| v as f32));
+        self.model.v3("up", [0.0, 1.0, 0.0]);
+        self.model.v3("sun", self.sun);
+        self.model.lights(&self.glows, |p| p);
+    }
+    /// То же для оружия в руках: координаты считаются от камеры, поэтому солнце и вспышки поворачиваем к ней.
+    pub fn models_view(&mut self, vp: &M4, cam: &Camera) {
+        self.use_models(vp);
+        let turn = |d: [f64; 3]| {
+            let dot = |a: [f64; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+            [dot(cam.right), dot(cam.up), -dot(cam.fwd)]
+        };
+        self.model.v3("eye", [0.0; 3]);
+        self.model.v3("up", turn([0.0, 1.0, 0.0]).map(|v| v as f32));
+        self.model.v3("sun", turn(self.sun.map(|v| v as f64)).map(|v| v as f32));
+        self.model.lights(&self.glows, |p| turn(std::array::from_fn(|k| p[k] - cam.p[k])));
+    }
+    fn use_models(&mut self, vp: &M4) {
         gl_state(0, 1, 0, 0);
         gl_use(self.model.id);
         gl_bind_vao(self.model_vao);
         gl_m4(self.model.at("vp"), vp);
-        self.model.v3("sun", sun.unwrap_or(self.sun));
         self.model.v3("fogc", FOG_COLOR);
     }
-    pub fn part(&mut self, p: Part, m: &M4, light: f64) {
-        gl_u1(self.model.at("light"), light as f32);
+    /// Свет для следующих деталей.
+    pub fn probe(&mut self, p: &Probe) {
+        self.model.v3("au", p.up);
+        self.model.v3("ad", p.down);
+        self.model.v3("sunc", p.sun);
+    }
+    pub fn part(&mut self, p: Part, m: &M4) {
         gl_m4(self.model.at("m"), m);
         self.draw(p.first, p.count, true);
+    }
+    pub fn sun(&self) -> [f64; 3] {
+        self.sun.map(|v| v as f64)
     }
 
     /// Рисует набор спрайтов. decal — лежат на поверхности, чуть ближе к камере, чтобы не мерцали.

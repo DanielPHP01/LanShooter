@@ -251,10 +251,10 @@ function listen() {
 async function start() {
   if (!gl) throw new Error('Браузер не поддерживает WebGL2. Обновите браузер или включите аппаратное ускорение.');
   const get = async (u) => { const r = await fetch(u, { cache: 'no-cache' }); if (!r.ok) throw new Error(`не загрузился ${u}`); return r.arrayBuffer(); };
-  const [code, bake, actors, weapons, info] = await Promise.all(['/game.wasm', '/bake.bin', '/actors.glb', '/weapons.glb', '/info.json'].map(get));
+  const [code, bake, actors, info] = await Promise.all(['/game.wasm', '/bake.bin', '/actors.glb', '/info.json'].map(get));
   const { instance } = await WebAssembly.instantiate(code, { env: { ...graphics, ...sound, ...page, ...system } });
   wasm = instance.exports; mem = wasm.memory;
-  [bake, actors, weapons].forEach((f, i) => pass(wasm.file, f, i));
+  [bake, actors].forEach((f, i) => pass(wasm.file, f, i));
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(STORE)); } catch { /* настройки испорчены — берём обычные */ }
   pass(wasm.start, JSON.stringify({ params, saved, info: JSON.parse(dec.decode(info)) }));

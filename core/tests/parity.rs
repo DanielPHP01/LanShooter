@@ -1,8 +1,8 @@
 //! Сверка с эталоном, снятым с версии на JavaScript: карта, лучи, навигация, текстуры.
-//! Движение и стрельба с тех пор другие: их проверяет feel.rs.
+//! Движение, стрельба и свет с тех пор другие: их проверяют feel.rs и light.rs.
 use osobnyak_core::json::Json;
 use osobnyak_core::map::{mansion, Map, Mat, MATS};
-use osobnyak_core::mapgeom::{build_geometry, tone, Lighter, CELL};
+use osobnyak_core::mapgeom::{build_geometry, CELL};
 use osobnyak_core::nav::Nav;
 use osobnyak_core::world::World;
 use osobnyak_core::{hypot3, textures};
@@ -50,27 +50,6 @@ fn rays() {
         if let Some(h) = h {
             assert_eq!(h.n.map(|v| v + 0.0), v3(e, 7).map(|v| v + 0.0));
         }
-    }
-}
-
-#[test]
-fn light() {
-    let r = reference();
-    let (m, w) = setup();
-    let l = Lighter::new(&m);
-    let g = build_geometry(&m, &w, CELL);
-    for e in r.get("light").arr() {
-        // в эталоне координаты округлены до 1e-9; на стыке коробок этого хватает, чтобы луч ушёл в другую сторону,
-        // поэтому берём точную вершину из геометрии
-        let (rp, n) = (v3(e, 0), v3(e, 3));
-        let p = g.groups.iter().flat_map(|g| g.pos.iter().zip(&g.nrm)).find(|(p, q)| **q == n && (0..3).all(|i| (p[i] - rp[i]).abs() < 2e-9));
-        let c = l.at(&m, &w, *p.expect("вершина есть").0, n);
-        for (k, c) in c.into_iter().enumerate() {
-            near(tone(c), e.at(6 + k).num(), 1e-6, "свет");
-        }
-    }
-    for e in r.get("levels").arr() {
-        near(l.level(&m, &w, v3(e, 0)), e.at(3).num(), 1e-6, "яркость персонажа");
     }
 }
 

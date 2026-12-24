@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod fx;
 mod gfx;
+mod guns;
 mod hud;
 mod m4;
 mod models;
@@ -40,8 +41,7 @@ pub unsafe extern "C" fn file(p: *mut u8, n: usize, which: i32) {
     let d = take(p, n);
     FILES.with_borrow_mut(|f| match which {
         0 => f.bake = d,
-        1 => f.actors = d,
-        _ => f.weapons = d,
+        _ => f.actors = d,
     });
 }
 #[no_mangle]

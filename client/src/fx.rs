@@ -1,8 +1,9 @@
 //! Эффекты: следы пуль, искры, кровь, отметины на стенах. Память постоянная, старое вытесняется новым.
-use crate::gfx::{Kind, Sprites};
+use crate::gfx::{Glow, Kind, Sprites};
 use crate::m4::Camera;
 use crate::sys::{random, rnd};
 use osobnyak_core::hypot3;
+use osobnyak_core::world::World;
 use std::collections::VecDeque;
 
 type P3 = [f64; 3];
@@ -32,8 +33,30 @@ struct Puff {
     kind: Kind,
 }
 
+/// Вспышка света: гаснет к концу жизни.
+struct Flash {
+    p: P3,
+    r: f64,
+    c: [f32; 3],
+    t: f64,
+    life: f64,
+}
+/// Гильза: летит, падает, подпрыгивает и остаётся лежать.
+pub struct Casing {
+    pub p: P3,
+    v: P3,
+    pub rot: P3,
+    spin: P3,
+    /// Меньше нуля — ещё не вылетела: у дробовика и снайперской её выбрасывает затвор.
+    t: f64,
+    pub shell: bool,
+    rang: bool,
+}
+
 #[derive(Default)]
 pub struct Fx {
+    flashes: Vec<Flash>,
+    casings: Vec<Casing>,
     puffs: Vec<Puff>,
     /// Дымовые завесы с сервера: место и сколько ещё держатся.
     pub clouds: Vec<(P3, f64)>,
@@ -65,6 +88,32 @@ impl Fx {
             push(&mut self.drops, 256, Drop { p, v, life: life * rnd(0.6, 1.2), col });
         }
     }
+    pub fn flash(&mut self, p: P3, r: f64, c: [f32; 3], life: f64) {
+        push(&mut self.flashes, 16, Flash { p, r, c, t: 0.0, life });
+    }
+    /// Самые заметные вспышки кадра: сильные и близкие к камере.
+    pub fn glows(&self) -> Vec<Glow> {
+        let mut list: Vec<(f64, Glow)> = self.flashes.iter().map(|f| {
+            let k = (1.0 - f.t / f.life) as f32;
+            let far = hypot3(f.p[0] - self.cam[0], f.p[1] - self.cam[1], f.p[2] - self.cam[2]);
+            (f.r / (1.0 + far) * k as f64, Glow { p: f.p, r: f.r, c: f.c.map(|v| v * k) })
+        }).collect();
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        list.into_iter().take(4).map(|g| g.1).collect()
+    }
+    pub fn casing(&mut self, p: P3, v: P3, delay: f64, shell: bool) {
+        let any = || rnd(-14.0, 14.0);
+        let spin = [any(), any(), any()];
+        push(&mut self.casings, 40, Casing { p, v, rot: [0.0; 3], spin, t: -delay, shell, rang: false });
+    }
+    pub fn casings(&self) -> impl Iterator<Item = &Casing> {
+        self.casings.iter().filter(|c| c.t >= 0.0)
+    }
+    /// Пыль и крошка того цвета, во что попали.
+    pub fn dust(&mut self, p: P3, n: P3, c: [f32; 3]) {
+        let v = n.map(|k| k * 0.55);
+        push(&mut self.puffs, 120, Puff { p, v, t: 0.0, life: 0.55, size: [0.05, 0.28], col: [c[0], c[1], c[2], 0.5], kind: Kind::Smoke });
+    }
     pub fn decal(&mut self, p: P3, n: P3) {
         if self.decals.len() >= 160 {
             self.decals.pop_front();
@@ -85,13 +134,50 @@ impl Fx {
             }
         }
         self.burst(p, 40, [1.0, 0.75, 0.3], 11.0, 0.7, [0.0, 0.4, 0.0]);
+        self.flash([p[0], p[1] + 0.6, p[2]], 16.0 * k, [3.2, 2.0, 0.9], 0.45);
     }
     pub fn clear_decals(&mut self) {
         self.decals.clear();
         self.puffs.clear();
+        self.casings.clear();
     }
 
-    pub fn update(&mut self, dt: f64) {
+    /// Возвращает места, где гильза впервые звякнула об пол.
+    pub fn update(&mut self, w: &World, dt: f64) -> Vec<P3> {
+        let mut rang = vec![];
+        for f in &mut self.flashes {
+            f.t += dt;
+        }
+        self.flashes.retain(|f| f.t < f.life);
+        for c in &mut self.casings {
+            c.t += dt;
+            if c.t < 0.0 || (c.rang && c.v[1] == 0.0) {
+                continue;
+            }
+            c.v[1] -= 9.8 * dt;
+            let step: P3 = c.v.map(|v| v * dt);
+            let l = hypot3(step[0], step[1], step[2]).max(1e-6);
+            if let Some(h) = w.raycast(c.p, step.map(|v| v / l), l + 0.006) {
+                // отскок теряет скорость; на полу вращение гаснет, гильза ложится набок
+                let into = c.v[0] * h.n[0] + c.v[1] * h.n[1] + c.v[2] * h.n[2];
+                c.v = std::array::from_fn(|k| (c.v[k] - h.n[k] * into * 1.38) * 0.62);
+                c.p = std::array::from_fn(|k| c.p[k] + h.n[k] * 0.002);
+                if !c.rang {
+                    c.rang = true;
+                    rang.push(c.p);
+                }
+                c.spin = c.spin.map(|s| s * 0.45);
+                if h.n[1] > 0.5 && into.abs() < 0.5 {
+                    (c.v, c.rot[0]) = ([0.0; 3], 0.0);
+                }
+                continue;
+            }
+            for k in 0..3 {
+                c.p[k] += step[k];
+                c.rot[k] += c.spin[k] * dt;
+            }
+        }
+        self.casings.retain(|c| c.t < 12.0);
         for t in &mut self.tracers {
             t.life -= dt;
         }
@@ -113,6 +199,7 @@ impl Fx {
         }
         self.puffs.retain(|f| f.t < f.life);
         self.clouds.iter_mut().for_each(|c| c.1 -= dt);
+        rang
     }
 
     pub fn draw_decals(&self, s: &mut Sprites) {

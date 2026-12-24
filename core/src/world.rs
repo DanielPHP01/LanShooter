@@ -21,6 +21,8 @@ pub struct World {
 pub struct Hit {
     pub t: f64,
     pub n: [f64; 3],
+    /// Номер коробки в World::boxes.
+    pub b: u32,
 }
 
 impl World {
@@ -122,7 +124,7 @@ impl World {
         let [ox, oy, oz] = o;
         let [dx, dy, dz] = d;
         let mut best = max_t;
-        let mut hit: Option<[f64; 3]> = None;
+        let mut hit: Option<([f64; 3], u32)> = None;
         let mut cx = ((ox - self.ox) / CELL).floor() as i32;
         let mut cz = ((oz - self.oz) / CELL).floor() as i32;
         let step_x = if dx > 0.0 { 1 } else { -1 };
@@ -173,7 +175,7 @@ impl World {
                         best = t0;
                         let mut n = [0.0; 3];
                         n[axis] = sign;
-                        hit = Some(n);
+                        hit = Some((n, i as u32));
                     }
                 }
             }
@@ -192,7 +194,7 @@ impl World {
                 break;
             }
         }
-        hit.map(|n| Hit { t: best, n })
+        hit.map(|(n, b)| Hit { t: best, n, b })
     }
 
     /// Прямая видимость между двумя точками.

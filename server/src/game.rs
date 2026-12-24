@@ -477,6 +477,9 @@ impl Game {
                 if m.get("skip").truthy() {
                     self.phase_t = 0.0;
                 }
+                if let Some(w) = Wpn::from_id(m.get("w").str()) {
+                    if w == Wpn::Pistol { p.sim.inv.cur = Slot::S } else if w == Wpn::Poker { p.sim.inv.cur = Slot::K } else { p.sim.inv.give_primary(w) }
+                }
                 if m.get("rich").truthy() {
                     p.money = MAX_MONEY;
                     p.sim.inv.frag = MAX_FRAG;

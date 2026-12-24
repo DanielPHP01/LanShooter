@@ -1,5 +1,5 @@
 //! Клиент целиком: сеть, предсказание своего движения, сглаживание чужих игроков, ввод и сборка кадра.
-use crate::actor::{Actor, Kit, Seen, ViewModel};
+use crate::actor::{Actor, Holding, Kit, Seen, ViewModel};
 use crate::audio::Sfx;
 use crate::fx::Fx;
 use crate::gfx::{Gfx, Kind, Sprites};
@@ -10,9 +10,9 @@ use crate::models::Models;
 use crate::overlay::{self, Mate, Radar};
 use crate::sys::*;
 use osobnyak_core::json::{quote, Json};
-use osobnyak_core::map::{mansion, Map};
-use osobnyak_core::mapgeom::{bake_colors, build_geometry, read_bake, Lighter, CELL};
-use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT, EYE_STAND, TUCK};
+use osobnyak_core::map::{mansion, Map, Mat};
+use osobnyak_core::mapgeom::{albedo, bake_colors, build_geometry, read_bake, FaceMap, Lighter, Probe, CELL};
+use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT, EYE_STAND, RUN_SPEED, TUCK};
 use osobnyak_core::weapons::{current_spread, Ammo, Fire, Inventory, Slot, Wpn};
 use osobnyak_core::world::World;
 use osobnyak_core::{hypot2, hypot3, round_half_up};
@@ -24,6 +24,8 @@ type P3 = [f64; 3];
 /// Чужих игроков показываем с этой задержкой, мс: между двумя снимками, без рывков.
 const INTERP: f64 = 100.0;
 const FOV: f64 = 72.0;
+/// Свет вспышки выстрела.
+const MUZZLE: [f32; 3] = [2.0, 1.35, 0.65];
 const FOV_SCOPE: f64 = 20.0;
 
 struct Settings {
@@ -78,6 +80,9 @@ pub struct App {
     map: Map,
     world: World,
     light: Lighter,
+    /// Запечённый свет карты: по нему бойцы получают отсвет стен.
+    faces: FaceMap,
+    colors: Vec<u16>,
     kit: Kit,
     gfx: Gfx,
     fx: Fx,
@@ -161,9 +166,9 @@ pub struct App {
     spec: i32,
     last: f64,
     light_t: f64,
-    my_light: f64,
+    my_light: Probe,
     step_t: f64,
-    was_reload: bool,
+    was_reload: f64,
     click_t: f64,
     fps: (f64, u32),
     load_ms: f64,
@@ -175,7 +180,6 @@ pub struct App {
 pub struct Files {
     pub bake: Vec<u8>,
     pub actors: Vec<u8>,
-    pub weapons: Vec<u8>,
 }
 
 fn wrap(a: f64) -> f64 {
@@ -192,12 +196,10 @@ impl App {
         // свет считает сервер; если его файл не подошёл, считаем сами — дольше, но играть можно
         let colors = read_bake(&map, &geom, &files.bake).unwrap_or_else(|| bake_colors(&map, &world, &geom, 1));
         let mut models = Models::default();
-        for (name, f) in [("actors", &files.actors), ("weapons", &files.weapons)] {
-            if models.load_glb(f).is_none() {
-                log(&format!("{name}.glb не читается"));
-            }
+        if models.load_glb(&files.actors).is_none() {
+            log("actors.glb не читается");
         }
-        models.build_props();
+        let kit = Kit::new(&mut models);
         let gfx = Gfx::new(&map, &geom, &colors, &models);
         let (params, saved) = (cfg.get("params"), cfg.get("saved"));
         let text = |j: &Json, or: &str| if j.str().is_empty() { or.to_string() } else { j.str().to_string() };
@@ -211,7 +213,7 @@ impl App {
         };
         let light = Lighter::new(&map);
         let mut app = App {
-            kit: Kit::new(&models), gfx, light, world, fx: Fx::default(), sfx: Sfx::default(), hud: Hud::default(), vm: ViewModel::default(),
+            kit, gfx, light, faces: geom.faces, colors, world, fx: Fx::default(), sfx: Sfx::default(), hud: Hud::default(), vm: ViewModel::default(),
             radar: Radar::new(&map), charge: Charge::None, fuse: 0.0, beep_t: 0.0, using: 0.0, can_use: false, admin: false, typing: false,
             hurts: vec![], shake: 0.0, nades: vec![],
             sprites: Sprites::default(), scale: set.scale(), calm: (0, 0), set, test: !matches!(params.get("test"), Json::Null), size: (1.0, 1.0), playing: false, my_id: 0, team: 0,
@@ -219,8 +221,8 @@ impl App {
             money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![], map,
             team_names: ["Налётчики".into(), "Охрана".into()], snaps: VecDeque::new(), offset: None, pending: vec![], seq: 0, acc: 0.0,
             prev: [0.0; 3], smooth: [0.0; 3], eye: EYE_STAND, dip: 0.0, punch: [0.0; 2], yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false, free: false, paused: false, cursor: [-1.0; 2],
-            debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: 1.0, step_t: 0.0,
-            was_reload: false, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
+            debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: Probe::default(), step_t: 0.0,
+            was_reload: 0.0, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
         };
         app.load_ms = now() - t0;
         app.menu(cfg.get("info"));
@@ -632,7 +634,8 @@ impl App {
                 if let (Some(a), Some(s)) = (self.actors.iter_mut().find(|a| a.id == id), self.seen.iter().find(|s| s.id == id)) {
                     if !hidden && !melee {
                         a.muzzle();
-                        from = a.muzzle_at(s);
+                        from = a.muzzle_at(&self.kit, s);
+                        self.fx.flash(from, 6.0, MUZZLE, 0.06);
                     }
                 }
                 // по одному концу на каждую дробину; если дальше идёт нормаль — попали в стену
@@ -775,7 +778,18 @@ impl App {
     }
     fn impact(&mut self, at: P3, n: P3, sparks: usize) {
         self.fx.decal(at, n);
-        self.fx.burst(at, sparks, [0.9, 0.8, 0.5], 2.5, 0.25, n);
+        // из чего стена: короткий луч обратно в неё
+        let back = self.world.raycast(std::array::from_fn(|k| at[k] + n[k] * 0.05), n.map(|v| -v), 0.2);
+        let m = back.map_or(Mat::Plaster, |h| self.world.boxes[h.b as usize].m);
+        let c = albedo(m);
+        if matches!(m, Mat::Metal | Mat::Brass) {
+            self.fx.burst(at, sparks * 2, [1.0, 0.85, 0.5], 4.5, 0.3, n);
+        } else {
+            self.fx.burst(at, sparks, c.map(|v| v * 0.8), 2.2, 0.4, n);
+            if sparks > 1 {
+                self.fx.dust(at, n, c);
+            }
+        }
     }
 
     // ---------- такты ввода ----------
@@ -848,6 +862,26 @@ impl App {
         }
         self.sfx.shot(shot.wpn, None);
         self.vm.fire(shot.wpn);
+        if reach > 0.0 {
+            return;
+        }
+        let [yaw, pitch] = self.me.inv.aim(self.yaw, self.pitch);
+        let cam = Camera::new(o, yaw, pitch, FOV, 1.0);
+        self.fx.flash(self.vm.spot(&self.kit, shot.wpn, &cam, true), 7.0, MUZZLE, 0.06);
+        // гильза летит вправо и вверх; у дробовика и снайперской её выбрасывает затвор
+        let delay = match shot.wpn {
+            Wpn::Shotgun => 0.3,
+            Wpn::Sniper => 0.66,
+            _ => 0.0,
+        };
+        if delay > 0.0 {
+            self.sfx.bolt(delay - 0.1, 0.2);
+        }
+        let b = &self.me.body;
+        let (side, rise, on) = (rnd(1.3, 2.1), rnd(1.2, 2.0), rnd(-0.5, 0.3));
+        let v = [b.vx, b.vy * 0.5, b.vz];
+        let v = std::array::from_fn(|k| v[k] + cam.right[k] * side + cam.up[k] * rise + cam.fwd[k] * on);
+        self.fx.casing(self.vm.spot(&self.kit, shot.wpn, &cam, false), v, delay, shot.wpn == Wpn::Shotgun);
     }
 
     // ---------- чужие игроки ----------
@@ -998,12 +1032,14 @@ impl App {
         let relight = self.light_t <= 0.0;
         if relight {
             self.light_t = 0.2;
-            self.my_light = self.light.level(&self.map, &self.world, [cam.p[0], cam.p[1] - 0.3, cam.p[2]]);
+            let p = [cam.p[0], cam.p[1] - 0.3, cam.p[2]];
+            self.my_light = self.light.probe(&self.map, &self.world, &self.faces, &self.colors, p).at_least(0.5);
         }
         for a in &mut self.actors {
             let Some(s) = self.seen.iter().find(|s| s.id == a.id) else { continue };
             if relight {
-                a.light = self.light.level(&self.map, &self.world, [s.p[0], s.p[1] + 1.3, s.p[2]]);
+                let p = [s.p[0], s.p[1] + 1.3, s.p[2]];
+                a.light = self.light.probe(&self.map, &self.world, &self.faces, &self.colors, p).at_least(0.36);
             }
             a.update(s, dt);
             a.step_t -= dt;
@@ -1019,9 +1055,10 @@ impl App {
                 self.step_t = 0.36;
                 self.sfx.step(None);
             }
-            let rl = self.me.inv.rl > 0.0;
-            if rl && !self.was_reload {
-                self.sfx.reload();
+            // у дробовика каждый патрон — отдельная перезарядка
+            let (rl, def) = (self.me.inv.rl, self.me.inv.def());
+            if rl > self.was_reload {
+                self.sfx.reload(def.reload, def.shells);
             }
             self.was_reload = rl;
         }
@@ -1033,7 +1070,9 @@ impl App {
                 self.sfx.beep([p[0], p[2]]);
             }
         }
-        self.fx.update(dt);
+        for p in self.fx.update(&self.world, dt) {
+            self.sfx.casing([p[0], p[2]]);
+        }
         self.draw(&cam, dt, t / 1000.0);
         if self.playing {
             self.draw_hud(dt, t, &spec_text);
@@ -1044,6 +1083,7 @@ impl App {
     fn draw(&mut self, cam: &Camera, dt: f64, time: f64) {
         let px = |v: f64| (v * self.scale).round().max(1.0) as i32;
         self.gfx.begin(px(self.size.0), px(self.size.1));
+        self.gfx.glows = self.fx.glows();
         self.gfx.world(cam, time);
         let hide = if self.alive { self.my_id } else { self.spec };
         let list: Vec<(&Actor, Seen)> = self.actors.iter().filter_map(|a| {
@@ -1052,21 +1092,32 @@ impl App {
             let (lo, hi) = ([s.p[0] - 1.9, s.p[1] - 0.2, s.p[2] - 1.9], [s.p[0] + 1.9, s.p[1] + 2.0, s.p[2] + 1.9]);
             cam.sees(lo, hi).then_some((a, *s))
         }).collect();
-        self.gfx.models(&cam.vp, None);
+        self.gfx.models(cam);
         for (a, s) in &list {
             a.draw(&mut self.gfx, &self.kit, s);
         }
-        let lay = |p: P3| self.light.level(&self.map, &self.world, [p[0], p[1] + 0.3, p[2]]);
+        let lay = |p: P3| self.light.probe(&self.map, &self.world, &self.faces, &self.colors, [p[0], p[1] + 0.3, p[2]]).at_least(0.45);
         if let Charge::Dropped(p) | Charge::Planted(p) = self.charge {
-            self.gfx.part(self.kit.charge, &m4::trans(p[0], p[1], p[2]), lay(p).max(0.7));
+            self.gfx.probe(&lay(p));
+            self.gfx.part(self.kit.charge, &m4::trans(p[0], p[1], p[2]));
         }
         for (id, smoke, p) in &self.nades {
             let spin = time * 9.0 + *id as f64;
             let m = m4::chain(&[m4::trans(p[0], p[1], p[2]), m4::rot_x(spin), m4::rot_z(spin * 0.7)]);
-            self.gfx.part(self.kit.nades[*smoke as usize], &m, 0.9);
+            self.gfx.probe(&lay(*p));
+            self.gfx.part(self.kit.nades[*smoke as usize], &m);
+        }
+        self.gfx.probe(&self.my_light);
+        for c in self.fx.casings() {
+            let m = m4::chain(&[m4::trans(c.p[0], c.p[1] + 0.005, c.p[2]), m4::rot_y(c.rot[1]), m4::rot_x(c.rot[0]), m4::rot_z(c.rot[2])]);
+            self.gfx.part(self.kit.casings[c.shell as usize], &m);
         }
         for (a, s) in &list {
-            a.shadow(s, self.world.floor_at(s.p[0], s.p[2], s.p[1] + 0.1), &mut self.sprites);
+            // вытянутая тень ложится только на ровное место: на ступеньках и краях она повисла бы в воздухе
+            let (floor, sun) = (self.world.floor_at(s.p[0], s.p[2], s.p[1] + 0.1), self.gfx.sun());
+            let far = |k: f64| self.world.floor_at(s.p[0] - sun[0] * k, s.p[2] - sun[2] * k, floor + 0.3);
+            let level = [0.6, 1.3, 2.0].iter().all(|&k| (far(k) - floor).abs() < 0.03);
+            a.shadow(s, floor, sun, level, &mut self.sprites);
         }
         for s in &self.map.sites {
             // место для заряда обведено полосой на полу
@@ -1086,7 +1137,7 @@ impl App {
         }
         self.fx.draw(cam, &mut self.sprites);
         for (a, s) in &list {
-            a.flash(s, cam, &mut self.sprites);
+            a.flash(&self.kit, s, cam, &mut self.sprites);
         }
         self.fx.draw_smoke(cam, &mut self.sprites);
         self.gfx.sprites(&cam.vp, &mut self.sprites, false);
@@ -1094,12 +1145,11 @@ impl App {
         if self.playing && self.alive {
             gl_clear_depth();
             let (inv, b) = (&self.me.inv, &self.me.body);
-            let reload = if inv.rl > 0.0 { 1.0 - inv.rl / inv.def().reload } else { 0.0 };
-            let show = !self.scoped();
-            self.vm.draw(
-                &mut self.gfx, &self.kit, &mut self.sprites, dt, cam.aspect, inv.wpn(), self.team, b.speed() > 1.0 && b.g, reload, self.mouse_d,
-                self.my_light, show,
-            );
+            let hold = Holding {
+                w: inv.wpn(), team: self.team, mag: inv.ammo().map_or(0, |a| a.mag), walk: if b.g { (b.speed() / RUN_SPEED).min(1.0) } else { 0.0 }, vy: b.vy,
+                reload: (inv.rl > 0.0).then(|| (1.0 - inv.rl / inv.def().reload).max(0.0)), mouse: self.mouse_d, light: &self.my_light, show: !self.scoped(),
+            };
+            self.vm.draw(&mut self.gfx, &self.kit, &mut self.sprites, dt, cam, &hold);
         }
         self.mouse_d = [0.0; 2];
     }

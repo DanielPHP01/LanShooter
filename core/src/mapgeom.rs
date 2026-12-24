@@ -2,7 +2,7 @@
 //! клиент строит геометрию сам: код общий, поэтому порядок вершин совпадает.
 use crate::hypot3;
 use crate::map::{BBox, Map, Mat, MATS};
-use crate::world::World;
+use crate::world::{Hit, World};
 
 /// Шаг сетки вершин на гранях, м.
 pub const CELL: f64 = 0.35;
@@ -21,6 +21,38 @@ fn tex_scale(m: Mat) -> f64 {
         Brass => 1.0,
         Painting | Painting2 => 0.0,
         Hedge | Cobble | Tile | Marble | Stone | Metal | Bed | Clip => 2.0,
+    }
+}
+
+/// Средний цвет материала: столько света он отражает в комнату. Совпадение с текстурами проверяет light.rs.
+pub fn albedo(m: Mat) -> [f32; 3] {
+    use Mat::*;
+    match m {
+        Bark => [0.38, 0.29, 0.21],
+        Bed => [0.55, 0.38, 0.39],
+        Brass => [0.77, 0.61, 0.28],
+        Brick => [0.56, 0.32, 0.27],
+        Ceiling => [0.89, 0.88, 0.84],
+        Clip | Plaster => [0.83, 0.81, 0.77],
+        Cobble => [0.39, 0.38, 0.36],
+        Concrete => [0.52, 0.51, 0.49],
+        Crate => [0.58, 0.42, 0.23],
+        Grass => [0.34, 0.48, 0.19],
+        Hedge => [0.16, 0.38, 0.16],
+        Leaves => [0.19, 0.38, 0.15],
+        Marble => [0.74, 0.73, 0.71],
+        Metal => [0.37, 0.39, 0.41],
+        Painting => [0.49, 0.54, 0.51],
+        Painting2 => [0.37, 0.24, 0.19],
+        Path => [0.67, 0.60, 0.47],
+        Roof => [0.30, 0.31, 0.35],
+        Shelf => [0.35, 0.29, 0.28],
+        Stone => [0.73, 0.71, 0.67],
+        Tile => [0.53, 0.53, 0.52],
+        Wallpaper => [0.46, 0.16, 0.15],
+        Water => [0.16, 0.38, 0.52],
+        Wood => [0.67, 0.45, 0.26],
+        WoodDark => [0.39, 0.24, 0.14],
     }
 }
 
@@ -66,13 +98,44 @@ pub struct Geometry {
     pub verts: usize,
     /// Сколько граней выброшено, потому что их не видно.
     pub culled: usize,
+    pub faces: FaceMap,
+}
+/// Где в буфере лежит сетка грани: первая вершина, шаги по двум осям и материал.
+#[derive(Clone, Copy)]
+struct Grid {
+    base: u32,
+    nu: u32,
+    nv: u32,
+    m: Mat,
+}
+/// По номеру коробки в World и стороне находит сетку вершин: так луч узнаёт цвет места, в которое попал.
+pub struct FaceMap(Vec<[Option<Grid>; 6]>);
+impl FaceMap {
+    /// Ближайшая вершина к точке попадания p и материал грани. None — грань скрыта.
+    pub fn at(&self, w: &World, h: &Hit, p: [f64; 3]) -> Option<(u32, Mat)> {
+        let axis = h.n.iter().position(|v| *v != 0.0)?;
+        let side = axis * 2 + (h.n[axis] < 0.0) as usize;
+        let g = self.0.get(h.b as usize)?[side]?;
+        let f = &faces(&w.boxes[h.b as usize])[side];
+        let part = |e: &[f64; 3], n: u32| {
+            let l2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            let k = ((p[0] - f.o[0]) * e[0] + (p[1] - f.o[1]) * e[1] + (p[2] - f.o[2]) * e[2]) / l2;
+            ((k * n as f64 + 0.5) as i64).clamp(0, n as i64) as u32
+        };
+        Some((g.base + part(&f.v, g.nv) * (g.nu + 1) + part(&f.u, g.nu), g.m))
+    }
 }
 
 pub fn build_geometry(map: &Map, w: &World, cell: f64) -> Geometry {
     let mut by_mat: Vec<Group> = MATS.iter().map(|&mat| Group { mat, pos: vec![], nrm: vec![], uv: vec![], idx: vec![] }).collect();
     let mut culled = 0;
+    let mut face_map: Vec<[Option<Grid>; 6]> = Vec::with_capacity(w.boxes.len());
     let at = |f: &Face, a: f64, c: f64| -> [f64; 3] { std::array::from_fn(|i| f.o[i] + f.u[i] * a + f.v[i] * c) };
     for b in &map.boxes {
+        // номера в World — это коробки по порядку без декора
+        if !b.decor {
+            face_map.push([None; 6]);
+        }
         if b.clip {
             continue;
         }
@@ -101,6 +164,9 @@ pub fn build_geometry(map: &Map, w: &World, cell: f64) -> Geometry {
             let nu = ((lu / cell).ceil() as usize).clamp(1, 160);
             let nv = ((lv / cell).ceil() as usize).clamp(1, 160);
             let base = g.pos.len() as u32;
+            if !b.decor {
+                face_map.last_mut().unwrap()[fi] = Some(Grid { base, nu: nu as u32, nv: nv as u32, m });
+            }
             for j in 0..=nv {
                 for i in 0..=nu {
                     let (a, c) = (i as f64 / nu as f64, j as f64 / nv as f64);
@@ -124,9 +190,18 @@ pub fn build_geometry(map: &Map, w: &World, cell: f64) -> Geometry {
             }
         }
     }
+    // номера внутри материала превращаем в номера в общем буфере
+    let mut start = [0u32; MATS.len()];
+    let mut verts = 0;
+    for (s, g) in start.iter_mut().zip(&by_mat) {
+        *s = verts as u32;
+        verts += g.pos.len();
+    }
+    for g in face_map.iter_mut().flatten().flatten() {
+        g.base += start[g.m as usize];
+    }
     by_mat.retain(|g| !g.pos.is_empty());
-    let verts = by_mat.iter().map(|g| g.pos.len()).sum();
-    Geometry { groups: by_mat, verts, culled }
+    Geometry { groups: by_mat, verts, culled, faces: FaceMap(face_map) }
 }
 
 const HEMI_N: usize = 14;
@@ -151,18 +226,17 @@ impl Lighter {
         Lighter { hemi, sun: norm(map.sun_dir) }
     }
 
-    /// Яркость в точке до тон-кривой: солнце с мягкой полутенью, небо с затенением углов, лампы.
-    pub fn at(&self, map: &Map, w: &World, p: [f64; 3], n: [f64; 3]) -> [f64; 3] {
+    /// Прямой свет в точке до тон-кривой: небо с затенением углов, лампы и отдельно солнце с мягкой полутенью.
+    /// В hits попадает, во что упёрся каждый луч полусферы: оттуда потом придёт отражённый свет.
+    fn direct(&self, map: &Map, w: &World, p: [f64; 3], n: [f64; 3], hits: &mut [Option<Hit>; HEMI_N]) -> [[f64; 3]; 2] {
         let q: [f64; 3] = std::array::from_fn(|i| p[i] + n[i] * 0.03);
-        let up = if n[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let t = norm(cross(up, n));
-        let bi = cross(n, t);
+        let (t, bi) = basis(n);
 
         // небо и затенение: один луч на направление полусферы
         let (mut vis, mut ao) = (0.0, 0.0);
-        for l in &self.hemi {
-            let d = std::array::from_fn(|i| t[i] * l[0] + bi[i] * l[1] + n[i] * l[2]);
-            match w.raycast(q, d, SKY_R) {
+        for (l, hit) in self.hemi.iter().zip(hits.iter_mut()) {
+            *hit = w.raycast(q, turn(l, t, bi, n), SKY_R);
+            match hit {
                 None => {
                     vis += 1.0;
                     ao += 1.0;
@@ -187,14 +261,10 @@ impl Lighter {
             sun = ndl * lit as f64 / 3.0;
         }
 
-        // небо, закрытое стенами, и углы темнее; плюс отражённый свет от стен и пола
-        let amb = (0.1 + 0.5 * vis) * (0.28 + 0.72 * ao);
-        let fill = 0.035 + 0.03 * ao;
-        let mut c = [
-            map.sun_color[0] * sun * 0.95 + map.sky[0] * amb * 0.95 + fill,
-            map.sun_color[1] * sun * 0.95 + map.sky[1] * amb * 0.9 + fill * 0.97,
-            map.sun_color[2] * sun * 0.95 + map.sky[2] * amb * 0.85 + fill * 0.9,
-        ];
+        // небо, закрытое стенами, и углы темнее; остаток света, чтобы нигде не было черноты
+        let amb = (0.08 + 0.5 * vis) * (0.22 + 0.78 * ao);
+        let fill = 0.05 + 0.04 * ao;
+        let mut c = [map.sky[0] * amb * 0.95 + fill, map.sky[1] * amb * 0.9 + fill * 0.97, map.sky[2] * amb * 0.85 + fill * 0.9];
         for li in &map.lights {
             let d = [li.p[0] - q[0], li.p[1] - q[1], li.p[2] - q[2]];
             let dist = hypot3(d[0], d[1], d[2]);
@@ -205,19 +275,72 @@ impl Lighter {
             if nd <= 0.0 || w.raycast(q, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 0.15).is_some() {
                 continue;
             }
-            let att = (1.0 - dist / li.r).powi(2) * li.i * (0.3 + 0.7 * nd) * (0.45 + 0.55 * ao);
+            let att = (1.0 - dist / li.r).powi(2) * li.i * LAMP * (0.3 + 0.7 * nd) * (0.45 + 0.55 * ao);
             for i in 0..3 {
                 c[i] += li.c[i] * att;
             }
         }
-        c
+        [c, map.sun_color.map(|v| v * sun * SUN)]
     }
 
-    /// Средняя яркость для персонажей и оружия.
-    pub fn level(&self, map: &Map, w: &World, p: [f64; 3]) -> f64 {
-        let c = self.at(map, w, p, [0.0, 1.0, 0.0]);
-        ((tone(c[0]) + tone(c[1]) + tone(c[2])) / 3.0).clamp(0.35, 1.35)
+    /// Свет вокруг точки для бойцов и оружия: сверху, снизу и солнце, если оно сюда достаёт.
+    /// Отражённая часть берётся из уже посчитанных цветов карты, поэтому в красной комнате и отсвет красный.
+    pub fn probe(&self, map: &Map, w: &World, faces: &FaceMap, colors: &[u16], p: [f64; 3]) -> Probe {
+        let half = |y: f64| -> ([f32; 3], [f64; 3]) {
+            let n = [0.0, y, 0.0];
+            let mut hits = [None; HEMI_N];
+            let [c, sun] = self.direct(map, w, p, n, &mut hits);
+            let (t, bi) = basis(n);
+            let mut sum = c.map(|v| v as f32);
+            for (l, h) in self.hemi.iter().zip(&hits) {
+                let Some(h) = h else { continue };
+                let d = turn(l, t, bi, n);
+                let Some((v, m)) = faces.at(w, h, std::array::from_fn(|i| p[i] + n[i] * 0.03 + d[i] * h.t)) else { continue };
+                let Some(col) = colors.get(v as usize * 3..v as usize * 3 + 3) else { continue };
+                for ((s, c), a) in sum.iter_mut().zip(col).zip(albedo(m)) {
+                    *s += *c as f32 / PACK as f32 * a * BOUNCE / HEMI_N as f32;
+                }
+            }
+            (sum, sun)
+        };
+        let (up, sun) = half(1.0);
+        let (down, _) = half(-1.0);
+        // в direct солнце уже умножено на наклон площадки: возвращаем полную силу
+        Probe { up, down, sun: sun.map(|v| (v / self.sun[1]) as f32) }
     }
+}
+/// Сила солнца, ламп и доля отражённого света.
+const LAMP: f64 = 1.95;
+const SUN: f64 = 1.15;
+const BOUNCE: f32 = 0.9;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Probe {
+    pub up: [f32; 3],
+    pub down: [f32; 3],
+    pub sun: [f32; 3],
+}
+impl Probe {
+    /// Не темнее заданного: врага и своё оружие должно быть видно в любой комнате.
+    pub fn at_least(mut self, min: f32) -> Probe {
+        for c in [&mut self.up, &mut self.down] {
+            let top = c[0].max(c[1]).max(c[2]).max(1e-3);
+            if top < min {
+                *c = c.map(|v| (v / top * 0.5 + 0.5) * min);
+            }
+        }
+        self
+    }
+}
+
+/// Две оси поперёк нормали.
+fn basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let up = if n[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let t = norm(cross(up, n));
+    (t, cross(n, t))
+}
+fn turn(l: &[f64; 3], t: [f64; 3], bi: [f64; 3], n: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| t[i] * l[0] + bi[i] * l[1] + n[i] * l[2])
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -233,30 +356,74 @@ pub fn tone(c: f64) -> f64 {
     if c <= 0.7 { c } else { 0.7 + 0.8 * (1.0 - (-(c - 0.7) / 0.8).exp()) }
 }
 
-/// Цвета всех вершин по порядку групп, упакованные в u16 (масштаб PACK). Считает в несколько потоков.
-pub fn bake_colors(map: &Map, w: &World, geom: &Geometry, threads: usize) -> Vec<u16> {
-    let pts: Vec<([f64; 3], [f64; 3])> = geom.groups.iter().flat_map(|g| g.pos.iter().copied().zip(g.nrm.iter().copied())).collect();
-    let mut out = vec![0u16; pts.len() * 3];
-    let light = Lighter::new(map);
+/// Делит работу на куски и раздаёт потокам, по одному на каждое личное состояние из own.
+/// С одним состоянием потоков нет вовсе: в браузере их не запустить.
+fn parallel<S: Send, A: Sync, B: Send>(own: Vec<S>, src: &[A], dst: &mut [B], f: impl Fn(&mut S, &A, &mut B) + Sync) {
     // куски мельче числа потоков, чтобы тяжёлые места (дом) не достались одному потоку
     const CHUNK: usize = 2048;
-    let work = std::sync::Mutex::new(pts.chunks(CHUNK).zip(out.chunks_mut(CHUNK * 3)));
+    let work = std::sync::Mutex::new(src.chunks(CHUNK).zip(dst.chunks_mut(CHUNK)));
+    let run = |mut own: S| loop {
+        let Some((a, b)) = work.lock().unwrap().next() else { break };
+        a.iter().zip(b).for_each(|(a, b)| f(&mut own, a, b));
+    };
+    if own.len() < 2 {
+        own.into_iter().for_each(run);
+        return;
+    }
+    let run = &run;
     std::thread::scope(|s| {
-        for _ in 0..threads.max(1) {
-            // у каждого потока своя копия мира: метки обхода внутри не потокобезопасны
-            let (w, light, work) = (w.clone(), &light, &work);
-            s.spawn(move || loop {
-                let Some((src, dst)) = work.lock().unwrap().next() else { break };
-                for (i, &(p, n)) in src.iter().enumerate() {
-                    let c = light.at(map, &w, p, n);
-                    for k in 0..3 {
-                        dst[i * 3 + k] = crate::round_half_up(tone(c[k]) * PACK).clamp(0.0, 65535.0) as u16;
-                    }
-                }
-            });
+        for own in own {
+            s.spawn(move || run(own));
         }
     });
-    out
+}
+
+/// Цвета всех вершин по порядку групп, упакованные в u16 (масштаб PACK). Считает в несколько потоков.
+/// Сначала прямой свет, потом два отражения: каждый луч полусферы уже знает, в какую вершину он попал.
+pub fn bake_colors(map: &Map, w: &World, geom: &Geometry, threads: usize) -> Vec<u16> {
+    let pts: Vec<([f64; 3], [f64; 3])> = geom.groups.iter().flat_map(|g| g.pos.iter().copied().zip(g.nrm.iter().copied())).collect();
+    /// Прямой свет вершины и куда ушли её лучи: номер вершины и материал.
+    #[derive(Clone, Copy)]
+    struct Spot {
+        c: [f32; 3],
+        to: [u32; HEMI_N],
+        m: [Mat; HEMI_N],
+    }
+    let mut spots = vec![Spot { c: [0.0; 3], to: [u32::MAX; HEMI_N], m: [Mat::Clip; HEMI_N] }; pts.len()];
+    let light = Lighter::new(map);
+    let threads = threads.max(1);
+    // у каждого потока своя копия мира: метки обхода внутри не потокобезопасны
+    parallel(vec![w.clone(); threads], &pts, &mut spots, |w, &(p, n), s| {
+        let mut hits = [None; HEMI_N];
+        let [c, sun] = light.direct(map, w, p, n, &mut hits);
+        s.c = std::array::from_fn(|k| (c[k] + sun[k]) as f32);
+        let (t, bi) = basis(n);
+        for (i, h) in hits.iter().enumerate() {
+            let Some(h) = h else { continue };
+            let d = turn(&light.hemi[i], t, bi, n);
+            if let Some((v, m)) = geom.faces.at(w, h, std::array::from_fn(|k| p[k] + n[k] * 0.03 + d[k] * h.t)) {
+                (s.to[i], s.m[i]) = (v, m);
+            }
+        }
+    });
+    let mut lit: Vec<[f32; 3]> = spots.iter().map(|s| s.c).collect();
+    for _ in 0..2 {
+        let from = &lit;
+        let mut next = vec![[0.0f32; 3]; pts.len()];
+        parallel(vec![(); threads], &spots, &mut next, |_, s, d| {
+            *d = s.c;
+            for (&v, &m) in s.to.iter().zip(&s.m) {
+                if v != u32::MAX {
+                    let (e, a) = (from[v as usize], albedo(m));
+                    for k in 0..3 {
+                        d[k] += e[k] * a[k] * BOUNCE / HEMI_N as f32;
+                    }
+                }
+            }
+        });
+        lit = next;
+    }
+    lit.iter().flatten().map(|&c| crate::round_half_up(tone(c as f64) * PACK).clamp(0.0, 65535.0) as u16).collect()
 }
 
 /// Отпечаток карты: клиент сверяет его, чтобы не натянуть свет от другой версии.
@@ -284,7 +451,7 @@ pub fn map_hash(map: &Map) -> u32 {
 }
 
 /// Заголовок файла света: метка, число вершин, отпечаток карты.
-pub const BAKE_MAGIC: &[u8; 4] = b"LSB2";
+pub const BAKE_MAGIC: &[u8; 4] = b"LSB3";
 pub fn write_bake(map: &Map, geom: &Geometry, colors: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + colors.len() * 2);
     out.extend(BAKE_MAGIC);

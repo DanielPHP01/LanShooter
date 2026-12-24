@@ -116,7 +116,7 @@ fn run(a: Args) -> Result<(), String> {
     macro_rules! web {
         ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
     }
-    let mut embedded = web!["index.html", "style.css", "boot.js", "game.wasm", "actors.glb", "weapons.glb"];
+    let mut embedded = web!["index.html", "style.css", "boot.js", "game.wasm", "actors.glb"];
     embedded.push(("/bake.bin", "application/octet-stream", bake().into()));
     let files = Arc::new(Files { embedded, www: a.www.clone(), info: Box::new(info) });
     let mut game = Game::new(rng::Rng::from_os(), a.dev, false);

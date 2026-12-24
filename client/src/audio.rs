@@ -114,6 +114,20 @@ impl Sfx {
             au_noise(0.0, 0.11, 420.0, 120.0, 1.0, LOW, 1.2);
         }
     }
+    /// Гильза звякнула об пол.
+    pub fn casing(&self, at: [f64; 2]) {
+        if self.out(Some(at), 9.0, 0.16, 0.0) {
+            au_tone(0.0, 0.05, rnd(4200.0, 5600.0), 3900.0, SINE, 0.5);
+            au_tone(0.07, 0.03, rnd(4800.0, 6200.0), 4600.0, SINE, 0.25);
+        }
+    }
+    /// Затвор или цевьё ходит туда-обратно через delay секунд.
+    pub fn bolt(&self, delay: f64, gap: f64) {
+        if self.out(None, 0.0, 0.3, 0.0) {
+            au_noise(delay, 0.05, 2300.0, 1200.0, 3.0, BAND, 1.0);
+            au_noise(delay + gap, 0.06, 3000.0, 1500.0, 3.0, BAND, 1.2);
+        }
+    }
     pub fn impact(&self, at: [f64; 2]) {
         if self.out(Some(at), 25.0, 0.35, 0.0) {
             au_noise(0.0, 0.05, 3500.0, 1500.0, 2.0, BAND, 0.8);
@@ -140,10 +154,17 @@ impl Sfx {
             au_tone(0.0, 0.03, 2200.0, 1800.0, SQUARE, 0.4);
         }
     }
-    pub fn reload(&self) {
+    /// Щелчки совпадают с движением: магазин вышел, вошёл, затвор передёрнут. len — вся перезарядка, с.
+    pub fn reload(&self, len: f64, shells: bool) {
         if self.out(None, 0.0, 0.35, 0.0) {
-            au_noise(0.15, 0.04, 3000.0, 2000.0, 3.0, BAND, 1.0);
-            au_noise(0.55, 0.05, 2500.0, 1500.0, 3.0, BAND, 1.0);
+            if shells {
+                au_noise(len * 0.55, 0.04, 2600.0, 1500.0, 3.0, BAND, 1.0);
+                au_noise(len * 0.72, 0.03, 3600.0, 2400.0, 3.0, BAND, 0.8);
+                return;
+            }
+            for (k, f) in [(0.2, 2600.0), (0.63, 2100.0), (0.82, 3000.0), (0.9, 3600.0)] {
+                au_noise(len * k, 0.05, f, f * 0.6, 3.0, BAND, 1.1);
+            }
         }
     }
     pub fn buy(&self) {
