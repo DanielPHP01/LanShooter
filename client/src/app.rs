@@ -143,6 +143,11 @@ pub struct App {
     locked: bool,
     /// Браузер отказался захватить мышь.
     refused: bool,
+    /// Захвата здесь нет совсем: играем без него, у края окна поворачиваемся сами.
+    free: bool,
+    paused: bool,
+    /// Где курсор в окне (нужно только без захвата).
+    cursor: [f64; 2],
     debug_keys: u32,
     mouse_d: [f64; 2],
 
@@ -209,7 +214,7 @@ impl App {
             me: Sim { id: 0, body: Body::new(0.0, 0.0, -42.0, PI), inv: Inventory::default(), frozen: true }, alive: false, hp: 100, armor: 0,
             money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![], map,
             team_names: ["Налётчики".into(), "Охрана".into()], snaps: VecDeque::new(), offset: None, pending: vec![], seq: 0, acc: 0.0,
-            prev: [0.0; 3], smooth: [0.0; 3], eye: 1.62, yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false,
+            prev: [0.0; 3], smooth: [0.0; 3], eye: 1.62, yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false, free: false, paused: false, cursor: [-1.0; 2],
             debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: 1.0, step_t: 0.0,
             was_reload: false, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
         };
@@ -296,16 +301,26 @@ impl App {
     }
     fn lock(&mut self) {
         if self.test {
-            self.hud.class("pause", "hidden", true);
+            self.pause(false);
         }
         self.refused = false;
         mouse_lock(true);
     }
-    pub fn lock_changed(&mut self, on: bool) {
+    fn pause(&mut self, on: bool) {
+        self.paused = on;
+        self.hud.class("pause", "hidden", !on);
+    }
+    /// 0 — мышь отпущена, 1 — захвачена, 2 — захват недоступен, играем без него.
+    pub fn lock_changed(&mut self, state: i32) {
+        if state == 2 && self.free {
+            return;
+        }
+        let on = state == 1;
         self.locked = on;
-        self.refused = !on;
+        self.free = state == 2;
+        self.refused = state == 0;
         if self.playing {
-            self.hud.class("pause", "hidden", on || self.test);
+            self.pause(self.refused && !self.test);
         }
         if !on {
             // Esc при захваченной мыши браузер забирает себе: чат надо закрыть самим
@@ -320,7 +335,7 @@ impl App {
         self.mouse = [false; 3];
     }
     fn active(&self) -> bool {
-        self.playing && !self.typing && (self.locked || self.test)
+        self.playing && !self.typing && !self.paused && (self.locked || self.free || self.test)
     }
 
     // ---------- ввод ----------
@@ -337,7 +352,8 @@ impl App {
         if code == "Escape" && self.playing && !self.locked && !self.typing {
             // мышь не захвачена, сам браузер паузу не вызовет
             self.release();
-            self.hud.class("pause", "hidden", false);
+            self.free = false;
+            self.pause(true);
         }
         if !self.playing || (!self.active() && code != "Tab") {
             return false;
@@ -394,7 +410,9 @@ impl App {
         let i = l.iter().position(|s| s.0 == inv.cur).unwrap_or(0) + if down { 1 } else { l.len() - 1 };
         self.impulse |= l[i % l.len()].1;
     }
-    pub fn mouse_move(&mut self, dx: f64, dy: f64) {
+    /// Сдвиг мыши и место курсора в долях окна (отрицательное — курсор ушёл из окна).
+    pub fn mouse_move(&mut self, dx: f64, dy: f64, x: f64, y: f64) {
+        self.cursor = [x, y];
         // некоторые браузеры при захвате мыши присылают один огромный скачок
         if !self.active() || dx.abs() > 400.0 || dy.abs() > 400.0 {
             return;
@@ -459,7 +477,7 @@ impl App {
         ov_clear();
         self.hud.toggle_buy(false, 0, 0);
         self.hud.class("hud", "hidden", true);
-        self.hud.class("pause", "hidden", true);
+        self.pause(false);
         self.hud.class("menu", "hidden", false);
         self.hud.text("menuMsg", "Соединение с сервером потеряно.");
         mouse_lock(false);
@@ -479,7 +497,7 @@ impl App {
                 self.hud.class("hud", "hidden", false);
                 self.hud.text("menuMsg", "");
                 if self.refused {
-                    self.hud.class("pause", "hidden", false);
+                    self.pause(true);
                 }
                 let text = self.goal_text("Вы за команду");
                 self.hud.center(&text, 5.0);
@@ -934,6 +952,15 @@ impl App {
         let dt = ((t - self.last) / 1000.0).clamp(0.0, 0.1);
         self.last = t;
         self.quality(dt);
+        let aim = self.active() && !self.hud.buy_open;
+        self.hud.class("body", "aim", aim);
+        if aim && self.free && self.cursor[0] >= 0.0 {
+            // мышь не захвачена и дальше края окна не уйдёт: у края поворачиваемся сами
+            let edge = |v: f64| ((v - 0.88).max(0.0) - (0.12 - v).max(0.0)) / 0.12;
+            let k = self.set.sens.clamp(0.5, 2.0) * dt;
+            self.yaw -= edge(self.cursor[0]) * 3.2 * k;
+            self.pitch = (self.pitch - edge(self.cursor[1]) * 1.6 * k).clamp(-1.5, 1.5);
+        }
         if self.playing {
             self.steps(dt, t);
         }

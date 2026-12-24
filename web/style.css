@@ -3,6 +3,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-f
 #view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; image-rendering: pixelated; }
 #overlay { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 6; }
 .hidden { display: none !important; }
+/* в бою курсора нет, даже если браузер не дал захватить мышь */
+#body.aim, #body.aim * { cursor: none !important; }
 
 .screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: radial-gradient(ellipse at center, rgba(20,26,34,.72), rgba(5,7,10,.92)); z-index: 20; }
 .panel { width: min(560px, 92vw); background: #1b2129; border: 2px solid #3b4654; box-shadow: 0 0 0 4px #10141a, 0 20px 60px rgba(0,0,0,.6); padding: 26px 30px; }

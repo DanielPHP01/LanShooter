@@ -92,8 +92,8 @@ pub extern "C" fn focus_lost() {
     app(|a| a.release());
 }
 #[no_mangle]
-pub extern "C" fn mouse_move(dx: f64, dy: f64) {
-    app(|a| a.mouse_move(dx, dy));
+pub extern "C" fn mouse_move(dx: f64, dy: f64, x: f64, y: f64) {
+    app(|a| a.mouse_move(dx, dy, x, y));
 }
 #[no_mangle]
 pub extern "C" fn mouse_button(b: i32, down: i32) {
@@ -105,7 +105,7 @@ pub extern "C" fn wheel(dir: f64) {
 }
 #[no_mangle]
 pub extern "C" fn lock_changed(on: i32) {
-    app(|a| a.lock_changed(on != 0));
+    app(|a| a.lock_changed(on));
 }
 #[no_mangle]
 pub extern "C" fn debug_info() {

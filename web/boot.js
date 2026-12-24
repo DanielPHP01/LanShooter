@@ -192,15 +192,22 @@ const system = {
   },
   net_send: (p, n) => { if (ws && ws.readyState === 1) ws.send(str(p, n)); },
   mouse_lock(on) {
-    if (TEST) return;
     if (!on) { if (document.pointerLockElement) document.exitPointerLock(); return; }
-    // без ускорения мыши, если браузер умеет
-    const r = canvas.requestPointerLock({ unadjustedMovement: true });
-    if (r && r.catch) r.catch(() => { const q = canvas.requestPointerLock(); if (q && q.catch) q.catch(() => wasm.lock_changed(0)); }); // отказ: покажется пауза с кнопкой
+    queueMicrotask(() => grab(everLocked)); // не изнутри вызова wasm: ответ может прийти сразу
   },
 };
 
 // ---------- ввод ----------
+// Захват мыши. Сначала просим без ускорения, потом обычный. Сразу после Esc браузер больше секунды отказывает,
+// поэтому пробуем ещё раз. Если захват здесь не работал ни разу, играем без него: курсор всё равно скрыт.
+let everLocked = false;
+async function grab(again) {
+  for (const opt of [{ unadjustedMovement: true }, undefined]) {
+    try { await canvas.requestPointerLock(opt); return; } catch { /* пробуем следующий способ */ }
+  }
+  if (again) setTimeout(() => { if (!document.pointerLockElement) grab(false); }, 1300);
+  else wasm.lock_changed(everLocked ? 0 : 2);
+}
 function listen() {
   const typing = () => document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   addEventListener('keydown', (e) => {
@@ -215,12 +222,17 @@ function listen() {
   });
   addEventListener('keyup', (e) => pass(wasm.key, e.code, 0, 0));
   addEventListener('blur', () => wasm.focus_lost());
-  document.addEventListener('mousemove', (e) => wasm.mouse_move(e.movementX || 0, e.movementY || 0));
+  document.addEventListener('mousemove', (e) => wasm.mouse_move(e.movementX || 0, e.movementY || 0, e.clientX / innerWidth, e.clientY / innerHeight));
+  document.documentElement.addEventListener('mouseleave', () => wasm.mouse_move(0, 0, -1, -1));
   document.addEventListener('mousedown', (e) => wasm.mouse_button(e.button, 1));
   document.addEventListener('mouseup', (e) => wasm.mouse_button(e.button, 0));
   document.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('wheel', (e) => wasm.wheel(Math.sign(e.deltaY)), { passive: true });
-  document.addEventListener('pointerlockchange', () => wasm.lock_changed(document.pointerLockElement === canvas ? 1 : 0));
+  document.addEventListener('pointerlockchange', () => {
+    const on = document.pointerLockElement === canvas;
+    everLocked ||= on;
+    wasm.lock_changed(on ? 1 : 0);
+  });
   canvas.addEventListener('click', () => pass(wasm.ui_event, 'canvas'));
   // кнопки помечены data-ui, поля — data-set
   document.addEventListener('click', (e) => { const b = e.target.closest('[data-ui]'); if (b) pass(wasm.ui_event, b.dataset.ui); });
