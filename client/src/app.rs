@@ -12,7 +12,7 @@ use crate::sys::*;
 use osobnyak_core::json::{quote, Json};
 use osobnyak_core::map::{mansion, Map};
 use osobnyak_core::mapgeom::{bake_colors, build_geometry, read_bake, Lighter, CELL};
-use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT};
+use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT, EYE_STAND, TUCK};
 use osobnyak_core::weapons::{current_spread, Ammo, Fire, Inventory, Slot, Wpn};
 use osobnyak_core::world::World;
 use osobnyak_core::{hypot2, hypot3, round_half_up};
@@ -133,6 +133,10 @@ pub struct App {
     prev: P3,
     smooth: P3,
     eye: f64,
+    /// Просадка взгляда после приземления, м.
+    dip: f64,
+    /// Отдача на прошлом такте: между тактами взгляд ведём плавно.
+    punch: [f64; 2],
 
     // ввод
     yaw: f64,
@@ -214,7 +218,7 @@ impl App {
             me: Sim { id: 0, body: Body::new(0.0, 0.0, -42.0, PI), inv: Inventory::default(), frozen: true }, alive: false, hp: 100, armor: 0,
             money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![], map,
             team_names: ["Налётчики".into(), "Охрана".into()], snaps: VecDeque::new(), offset: None, pending: vec![], seq: 0, acc: 0.0,
-            prev: [0.0; 3], smooth: [0.0; 3], eye: 1.62, yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false, free: false, paused: false, cursor: [-1.0; 2],
+            prev: [0.0; 3], smooth: [0.0; 3], eye: EYE_STAND, dip: 0.0, punch: [0.0; 2], yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false, free: false, paused: false, cursor: [-1.0; 2],
             debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: 1.0, step_t: 0.0,
             was_reload: false, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
         };
@@ -579,7 +583,8 @@ impl App {
         let n = |i: usize| v.at(i).num();
         let (yaw, pitch) = (self.me.body.yaw, self.me.body.pitch);
         self.me.body = Body {
-            x: n(0), y: n(1), z: n(2), vx: n(3), vy: n(4), vz: n(5), g: n(6) != 0.0, c: n(7) != 0.0, jh: n(8) != 0.0, yaw, pitch,
+            x: n(0), y: n(1), z: n(2), vx: n(3), vy: n(4), vz: n(5), g: n(6) != 0.0, c: n(7) != 0.0, jh: n(8) != 0.0, tired: n(9), land: 0.0,
+            yaw, pitch,
         };
         self.me.inv = unpack_inv(m.get("i"));
         let q = m.get("q").int();
@@ -784,6 +789,8 @@ impl App {
             self.seq += 1;
             let b = &self.me.body;
             self.prev = [b.x, b.y, b.z];
+            let (was_low, was_air) = (b.c, !b.g);
+            self.punch = self.me.inv.punch;
             let r4 = |v: f64| round_half_up(v * 1e4) / 1e4;
             let cmd = Cmd {
                 seq: self.seq, k: self.bits(), yaw: r4(self.yaw), pitch: r4(self.pitch), rt: round_half_up(t + self.offset.unwrap_or(0.0) - INTERP),
@@ -796,6 +803,17 @@ impl App {
                 }
                 if let Some(shot) = sim_cmd(&self.world, &mut self.me, &cmd) {
                     self.on_fire(shot);
+                }
+                let b = &self.me.body;
+                if b.c != was_low && was_air {
+                    // поджал или опустил ноги в прыжке: тело сдвинулось, а взгляд остаётся на месте
+                    let d = if b.c { TUCK } else { -TUCK };
+                    self.prev[1] += d;
+                    self.eye -= d;
+                }
+                if b.land > 3.0 {
+                    self.dip = (self.dip + b.land * 0.012).min(0.14);
+                    self.sfx.land(b.land);
                 }
                 self.pending.push(cmd);
                 if self.pending.len() > 120 {
@@ -830,9 +848,6 @@ impl App {
         }
         self.sfx.shot(shot.wpn, None);
         self.vm.fire(shot.wpn);
-        let kick = shot.wpn.def().kick;
-        self.pitch = (self.pitch + kick * rnd(0.75, 1.25)).min(1.5);
-        self.yaw += rnd(-0.3, 0.3) * kick;
     }
 
     // ---------- чужие игроки ----------
@@ -898,10 +913,15 @@ impl App {
             let new = [b.x, b.y, b.z];
             let mut p: P3 = std::array::from_fn(|k| self.prev[k] + (new[k] - self.prev[k]) * f + self.smooth[k]);
             p[1] += self.eye;
+            self.dip *= (-dt * 9.0).exp();
+            p[1] -= self.dip;
+            // отдача: взгляд уходит вместе со стволом, пуля всегда летит в середину экрана
+            let kick: [f64; 2] = std::array::from_fn(|k| self.punch[k] + (self.me.inv.punch[k] - self.punch[k]) * f);
+            let (kup, kside) = (kick[0].to_radians(), kick[1].to_radians());
             let fov = if self.scoped() { FOV_SCOPE } else { FOV };
             // тряска от взрыва: быстро гаснет
             let (sx, sy) = ((t * 0.071).sin() * self.shake * 0.05, (t * 0.093).sin() * self.shake * 0.05);
-            return (Camera::new(p, self.yaw + sx, self.pitch + sy, fov, aspect), String::new());
+            return (Camera::new(p, self.yaw + sx - kside, (self.pitch + sy + kup).min(1.55), fov, aspect), String::new());
         }
         let find = |a: &App| a.seen.iter().find(|s| s.id == a.spec && s.alive).copied();
         if find(self).is_none() {
@@ -1151,12 +1171,12 @@ impl App {
         let seen: Vec<String> = self.seen.iter().map(|s| format!("[{},{:.2},{:.2},{:.2},{},{}]", s.id, s.p[0], s.p[1], s.p[2], s.alive as u8, s.team)).collect();
         format!(
             "{{\"verts\":{},\"ms\":{:.0},\"calls\":{},\"tris\":{},\"scale\":{},\"myId\":{},\"team\":{},\"alive\":{},\"hp\":{},\"phase\":{},\"round\":{},\
-             \"score\":[{},{}],\"players\":{},\"pos\":[{},{},{}],\"look\":[{},{}],\"pending\":{},\"smooth\":{:.4},\"ping\":{ping},\"charge\":{},\"wpn\":{},\"money\":{},\"nades\":{},\"clouds\":{},\"mag\":{},\"seen\":[{}]}}",
+             \"score\":[{},{}],\"players\":{},\"pos\":[{},{},{}],\"look\":[{},{}],\"pending\":{},\"smooth\":{:.4},\"ping\":{ping},\"charge\":{},\"wpn\":{},\"money\":{},\"nades\":{},\"clouds\":{},\"mag\":{},\"speed\":{:.3},\"punch\":[{:.3},{:.3}],\"seen\":[{}]}}",
             self.verts, self.load_ms, self.gfx.calls, self.gfx.tris, self.scale, self.my_id, self.team, self.alive, self.hp, quote(&self.phase), self.round,
             self.score[0], self.score[1], self.seen.len(), b.x, b.y, b.z, self.yaw, self.pitch, self.pending.len(),
             hypot3(self.smooth[0], self.smooth[1], self.smooth[2]),
             match self.charge { Charge::None => 0, Charge::Carried(_) => 1, Charge::Dropped(_) => 2, Charge::Planted(_) => 3 },
-            self.me.inv.wpn() as u8, self.money, self.nades.len(), self.fx.clouds.len(), a.map_or(-1, |a| a.mag), seen.join(",")
+            self.me.inv.wpn() as u8, self.money, self.nades.len(), self.fx.clouds.len(), a.map_or(-1, |a| a.mag), b.speed(), self.me.inv.punch[0], self.me.inv.punch[1], seen.join(",")
         )
     }
 }
@@ -1189,5 +1209,6 @@ fn unpack_inv(j: &Json) -> Inventory {
         },
         frag: j.at(9).int(), smoke: j.at(10).int(), kit: j.at(11).truthy(), p: ammo(j.at(1)), s: ammo(j.at(2)), cd: j.at(3).num(), rl: j.at(4).num(),
         sa: j.at(5).num(), sc: j.at(6).truthy(), fh: j.at(7).truthy(), ah: j.at(8).truthy(),
+        punch: [j.at(12).num(), j.at(13).num()], streak: j.at(14).num(), right: j.at(15).truthy(),
     }
 }

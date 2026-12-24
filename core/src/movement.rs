@@ -13,13 +13,28 @@ pub const EYE_STAND: f64 = 1.62;
 pub const EYE_CROUCH: f64 = 1.04;
 /// Высота ступеньки, на которую заходим без прыжка.
 pub const STEP: f64 = 0.45;
-const GRAVITY: f64 = 20.0;
-const JUMP_V: f64 = 6.3;
-const RUN_SPEED: f64 = 5.2;
-const FRICTION: f64 = 7.0;
-const STOP_SPEED: f64 = 1.6;
-const ACCEL: f64 = 9.0;
-const AIR_ACCEL: f64 = 1.6;
+/// Числа движения как в шутерах конца девяностых: юнит — дюйм, рост игрока 72 юнита.
+const UNIT: f64 = 0.0254;
+const GRAVITY: f64 = 800.0 * UNIT;
+/// Скорость прыжка на 45 юнитов вверх: √(2·800·45).
+const JUMP_V: f64 = 268.328 * UNIT;
+pub const RUN_SPEED: f64 = 250.0 * UNIT;
+const FRICTION: f64 = 4.0;
+const STOP_SPEED: f64 = 75.0 * UNIT;
+const ACCEL: f64 = 5.0;
+const AIR_ACCEL: f64 = 10.0;
+/// В воздухе разгоняемся только до этой скорости вдоль желаемого направления: отсюда повороты в прыжке.
+const AIR_CAP: f64 = 30.0 * UNIT;
+const DUCK_SPEED: f64 = 0.333;
+const WALK_SPEED: f64 = 0.52;
+/// Быстрее этого (в долях обычного бега) распрыжкой не разогнаться.
+const BUNNY_MAX: f64 = 1.2;
+/// Усталость после прыжка, с: пока не прошла, на земле тормозит, а следующий прыжок ниже.
+const TIRED: f64 = 1.3158;
+/// Присев в прыжке, поджимаем ноги на столько: так запрыгивают на ящики.
+pub const TUCK: f64 = 0.42;
+/// Быстрее этого стрелять неточно: перед выстрелом надо остановиться или идти шагом.
+pub const STEADY: f64 = 140.0 * UNIT;
 const EPS: f64 = 0.002;
 
 /// Биты команды ввода.
@@ -68,6 +83,10 @@ pub struct Body {
     pub c: bool,
     /// Прыжок был зажат на прошлом шаге.
     pub jh: bool,
+    /// Сколько ещё длится усталость после прыжка, с.
+    pub tired: f64,
+    /// С какой скоростью приземлился на этом шаге (0 — не приземлялся).
+    pub land: f64,
     pub yaw: f64,
     pub pitch: f64,
 }
@@ -153,17 +172,31 @@ fn move_horiz(w: &World, b: &mut Body, along_x: bool, delta: f64, h: f64) {
     *vel = 0.0;
 }
 
-fn accelerate(b: &mut Body, wx: f64, wz: f64, wish: f64, accel: f64) {
-    if wish <= 0.0 {
-        return;
+/// Разгон вдоль (wx, wz): не больше step за шаг и не быстрее cap в эту сторону.
+fn accelerate(b: &mut Body, wx: f64, wz: f64, cap: f64, step: f64) {
+    let add = cap - (b.vx * wx + b.vz * wz);
+    if cap > 0.0 && add > 0.0 {
+        let s = step.min(add);
+        b.vx += s * wx;
+        b.vz += s * wz;
     }
-    let add = wish - (b.vx * wx + b.vz * wz);
-    if add <= 0.0 {
-        return;
+}
+
+/// Присед на земле опускает голову, в воздухе — поджимает ноги.
+fn duck(w: &World, b: &mut Body, want: bool) {
+    if want && !b.c {
+        b.c = true;
+        if !b.g && !blocked(w, b.x, b.y + TUCK, b.z, CROUCH_H) {
+            b.y += TUCK;
+        }
+    } else if !want && b.c {
+        // встаём, только если есть место; в воздухе ноги сначала опускаются
+        let y = if b.g { b.y } else { b.y - TUCK };
+        if !blocked(w, b.x, y, b.z, STAND_H) {
+            b.c = false;
+            b.y = y;
+        }
     }
-    let s = (accel * DT * wish).min(add);
-    b.vx += s * wx;
-    b.vz += s * wz;
 }
 
 /// Один шаг тела. speed_mul — множитель скорости от оружия.
@@ -171,11 +204,9 @@ pub fn move_body(w: &World, b: &mut Body, cmd: &Cmd, speed_mul: f64, frozen: boo
     let k = if frozen { 0 } else { cmd.k };
     b.yaw = cmd.yaw;
     b.pitch = cmd.pitch;
-    if k & key::CROUCH != 0 {
-        b.c = true;
-    } else if b.c && !blocked(w, b.x, b.y, b.z, STAND_H) {
-        b.c = false;
-    }
+    b.land = 0.0;
+    b.tired = (b.tired - DT).max(0.0);
+    duck(w, b, k & key::CROUCH != 0);
     let h = b.height();
     let axis = |plus: u32, minus: u32| ((k & plus != 0) as i32 - (k & minus != 0) as i32) as f64;
     let (fm, sm) = (axis(key::F, key::B), axis(key::R, key::L));
@@ -183,39 +214,46 @@ pub fn move_body(w: &World, b: &mut Body, cmd: &Cmd, speed_mul: f64, frozen: boo
     // вперёд = (-sin, -cos), вправо = (cos, -sin)
     let (mut wx, mut wz) = (-sy * fm + cy * sm, -cy * fm - sy * sm);
     let wl = hypot2(wx, wz);
+    let top = RUN_SPEED * speed_mul;
     let mut wish = 0.0;
     if fm != 0.0 || sm != 0.0 {
         wx /= wl;
         wz /= wl;
-        wish = RUN_SPEED * speed_mul;
-        if b.c {
-            wish *= 0.36;
-        } else if k & key::WALK != 0 {
-            wish *= 0.52;
-        }
+        wish = top * if b.c { DUCK_SPEED } else if k & key::WALK != 0 { WALK_SPEED } else { 1.0 };
     }
+    // прыжок раньше трения: кто прыгнул в миг приземления, скорости не теряет
+    if b.g && k & key::JUMP != 0 && !b.jh {
+        let sp = b.speed();
+        if sp > top * BUNNY_MAX {
+            let f = top * BUNNY_MAX / sp * 0.8;
+            b.vx *= f;
+            b.vz *= f;
+        }
+        b.vy = JUMP_V * (1.0 - 0.19 * b.tired);
+        b.tired = TIRED;
+        b.g = false;
+    }
+    b.jh = k & key::JUMP != 0;
     if b.g {
         let sp = b.speed();
         if sp > 0.0 {
-            let ns = (sp - sp.max(STOP_SPEED) * FRICTION * DT).max(0.0) / sp;
+            // множитель усталости в оригинале — за кадр при 100 кадрах в секунду
+            let tired = (1.0 - 0.19 * b.tired).powf(DT * 100.0);
+            let ns = (sp - sp.max(STOP_SPEED) * FRICTION * DT).max(0.0) / sp * tired;
             b.vx *= ns;
             b.vz *= ns;
         }
-        accelerate(b, wx, wz, wish, ACCEL);
-        if k & key::JUMP != 0 && !b.jh && !b.c {
-            b.vy = JUMP_V;
-            b.g = false;
-        }
+        accelerate(b, wx, wz, wish, ACCEL * DT * wish);
     } else {
-        accelerate(b, wx, wz, wish.min(1.2), AIR_ACCEL * 8.0);
+        accelerate(b, wx, wz, wish.min(AIR_CAP), AIR_ACCEL * DT * wish);
     }
-    b.jh = k & key::JUMP != 0;
     if frozen {
         b.vx = 0.0;
         b.vz = 0.0;
     }
+    // тяжесть половинами до и после шага: высота прыжка не зависит от частоты тактов
     if !b.g {
-        b.vy -= GRAVITY * DT;
+        b.vy -= GRAVITY * DT * 0.5;
     }
 
     let (dx, dz) = (b.vx * DT, b.vz * DT);
@@ -241,6 +279,7 @@ pub fn move_body(w: &World, b: &mut Body, cmd: &Cmd, speed_mul: f64, frozen: boo
         } else if b.vy <= 0.0 {
             if top > f64::NEG_INFINITY {
                 b.y = top;
+                b.land = -b.vy;
                 b.vy = 0.0;
                 b.g = true;
             } else {
@@ -251,6 +290,9 @@ pub fn move_body(w: &World, b: &mut Body, cmd: &Cmd, speed_mul: f64, frozen: boo
             b.vy = 0.0;
         } else {
             b.y = ny;
+        }
+        if !b.g {
+            b.vy -= GRAVITY * DT * 0.5;
         }
     } else if settle_down(w, b, STEP + 0.02) {
         b.vy = 0.0;

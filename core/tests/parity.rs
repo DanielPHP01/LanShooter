@@ -1,10 +1,9 @@
-//! Сверка с эталоном, снятым с версии на JavaScript: карта, лучи, свет, движение, оружие, навигация, текстуры.
+//! Сверка с эталоном, снятым с версии на JavaScript: карта, лучи, навигация, текстуры.
+//! Движение и стрельба с тех пор другие: их проверяет feel.rs.
 use osobnyak_core::json::Json;
 use osobnyak_core::map::{mansion, Map, Mat, MATS};
 use osobnyak_core::mapgeom::{build_geometry, tone, Lighter, CELL};
-use osobnyak_core::movement::{sim_cmd, Body, Cmd, Sim};
 use osobnyak_core::nav::Nav;
-use osobnyak_core::weapons::{Ammo, Inventory, Slot, Wpn};
 use osobnyak_core::world::World;
 use osobnyak_core::{hypot3, textures};
 
@@ -72,44 +71,6 @@ fn light() {
     }
     for e in r.get("levels").arr() {
         near(l.level(&m, &w, v3(e, 0)), e.at(3).num(), 1e-6, "яркость персонажа");
-    }
-}
-
-#[test]
-fn movement_and_weapons() {
-    let (_, w) = setup();
-    for (run, e) in reference().get("moves").arr().iter().enumerate() {
-        let st = e.get("st");
-        let inv = Inventory { p: Some(Ammo::full(Wpn::Rifle)), ..Inventory::default() };
-        let mut p = Sim { id: 7, body: Body::new(st.at(0).num(), st.at(1).num(), st.at(2).num(), st.at(3).num()), inv, frozen: false };
-        let mut shots = Vec::new();
-        let mut trace = e.get("tr").arr().iter();
-        for (i, c) in e.get("cmds").arr().iter().enumerate() {
-            let seq = i as i32 + 1;
-            let cmd = Cmd { seq, k: c.at(0).int() as u32, yaw: c.at(1).num(), pitch: c.at(2).num(), rt: 0.0 };
-            if let Some(f) = sim_cmd(&w, &mut p, &cmd) {
-                shots.push((seq, f.dirs[0]));
-            }
-            if seq % 30 == 0 {
-                let t = trace.next().unwrap();
-                let (b, v) = (&p.body, &p.inv);
-                let bit = |b: bool| b as i32 as f64;
-                let got = [
-                    b.x, b.y, b.z, b.vx, b.vy, b.vz, bit(b.g), bit(b.c), bit(v.cur == Slot::P),
-                    v.p.unwrap().mag as f64, v.p.unwrap().res as f64, v.s.unwrap().mag as f64, v.cd, v.rl, v.sa,
-                ];
-                for (k, g) in got.into_iter().enumerate() {
-                    near(g, t.at(k).num(), 1e-6, &format!("серия {run}, такт {seq}, поле {k}"));
-                }
-            }
-        }
-        assert_eq!(shots.len() as f64, e.get("shots").num());
-        for (s, e) in shots.iter().zip(e.get("sd").arr()) {
-            assert_eq!(s.0, e.at(0).int());
-            for k in 0..3 {
-                near(s.1[k], e.at(1 + k).num(), 1e-8, "направление пули");
-            }
-        }
     }
 }
 

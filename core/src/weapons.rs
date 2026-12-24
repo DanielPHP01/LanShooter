@@ -1,6 +1,7 @@
 //! Оружие: характеристики, магазины, перезарядка, разброс. Разброс детерминированный (номер игрока и номер
-//! команды), поэтому клиент рисует след пули туда же, куда сервер считает попадание.
-use crate::movement::{key, Body, Cmd, Sim, DT};
+//! команды), поэтому клиент рисует след пули туда же, куда сервер считает попадание. Отдача уводит ствол вверх и вбок
+//! по одному и тому же закону, пуля летит туда, куда увело: очередь можно выучить и компенсировать мышью.
+use crate::movement::{key, Body, Cmd, Sim, DT, STEADY};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -38,7 +39,7 @@ pub struct Def {
     pub recover: f64,
     pub speed: f64,
     pub pen: f64,
-    pub kick: f64,
+    pub kick: Kick,
     pub range: f64,
     pub reward: i32,
     /// Сколько дробин в выстреле и как широко они расходятся.
@@ -46,30 +47,47 @@ pub struct Def {
     pub cone: f64,
     /// Ближний бой: докуда достаёт удар, м. 0 — это огнестрел.
     pub reach: f64,
+    /// Заряжается по одному патрону; стрельба прерывает зарядку. reload — время на патрон.
+    pub shells: bool,
+}
+/// Отдача в градусах: первый выстрел и прибавка за каждый следующий, потолок, и в среднем раз во сколько выстрелов
+/// ствол начинает вести в другую сторону (0 — не ведёт).
+#[derive(Clone, Copy, Debug)]
+pub struct Kick {
+    pub up: f64,
+    pub side: f64,
+    pub up_add: f64,
+    pub side_add: f64,
+    pub up_max: f64,
+    pub side_max: f64,
+    pub flip: f64,
+}
+const fn kick(up: f64, side: f64, up_add: f64, side_add: f64, up_max: f64, side_max: f64, flip: f64) -> Kick {
+    Kick { up, side, up_add, side_add, up_max, side_max, flip }
 }
 const BASE: Def = Def {
     id: "", name: "", short: "", price: 0, dmg: 0.0, head: 1.0, legs: 1.0, rate: 1.0, auto: false, mag: 0, res: 0, reload: 1.0, base: 0.0,
-    scoped: None, mv: 0.0, jump: 0.0, per: 0.0, max: 0.0, recover: 1.0, speed: 1.0, pen: 0.5, kick: 0.0, range: 1.0, reward: 300, pellets: 1,
-    cone: 0.0, reach: 0.0,
+    scoped: None, mv: 0.0, jump: 0.0, per: 0.0, max: 0.0, recover: 1.0, speed: 1.0, pen: 0.5, kick: kick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), range: 1.0,
+    reward: 300, pellets: 1, cone: 0.0, reach: 0.0, shells: false,
 };
 
 pub static DEFS: [Def; 6] = [
-    Def { id: "pistol", name: "Пистолет «Шмель»", short: "«Шмель»", price: 0, dmg: 27.0, head: 4.0, legs: 0.75, rate: 0.17, auto: false,
-        mag: 12, res: 48, reload: 2.0, base: 0.006, scoped: None, mv: 0.035, jump: 0.12, per: 0.014, max: 0.06, recover: 0.12,
-        speed: 1.0, pen: 0.5, kick: 0.012, range: 0.88, reward: 300, ..BASE },
+    Def { id: "pistol", name: "Пистолет «Шмель»", short: "«Шмель»", price: 0, dmg: 27.0, head: 4.0, legs: 0.75, rate: 0.15, auto: false,
+        mag: 12, res: 48, reload: 2.0, base: 0.005, scoped: None, mv: 0.03, jump: 0.12, per: 0.014, max: 0.06, recover: 0.16,
+        speed: 1.0, pen: 0.5, kick: kick(1.9, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0), range: 0.88, reward: 300, ..BASE },
     Def { id: "smg", name: "ПП «Оса»", short: "«Оса»", price: 1250, dmg: 23.0, head: 3.5, legs: 0.75, rate: 0.075, auto: true,
-        mag: 30, res: 120, reload: 2.3, base: 0.011, scoped: None, mv: 0.025, jump: 0.12, per: 0.006, max: 0.065, recover: 0.16,
-        speed: 0.98, pen: 0.55, kick: 0.006, range: 0.8, reward: 500, ..BASE },
+        mag: 30, res: 120, reload: 2.4, base: 0.008, scoped: None, mv: 0.012, jump: 0.1, per: 0.0016, max: 0.024, recover: 0.1,
+        speed: 1.0, pen: 0.55, kick: kick(0.55, 0.28, 0.1, 0.03, 3.6, 1.6, 8.0), range: 0.8, reward: 500, ..BASE },
     Def { id: "rifle", name: "Винтовка «Буран»", short: "«Буран»", price: 2700, dmg: 35.0, head: 4.0, legs: 0.75, rate: 0.1, auto: true,
-        mag: 30, res: 90, reload: 2.5, base: 0.004, scoped: None, mv: 0.07, jump: 0.16, per: 0.0085, max: 0.085, recover: 0.17,
-        speed: 0.9, pen: 0.75, kick: 0.009, range: 0.97, reward: 300, ..BASE },
+        mag: 30, res: 90, reload: 2.5, base: 0.003, scoped: None, mv: 0.045, jump: 0.16, per: 0.0018, max: 0.022, recover: 0.09,
+        speed: 0.884, pen: 0.75, kick: kick(1.0, 0.36, 0.18, 0.04, 5.8, 1.8, 8.0), range: 0.97, reward: 300, ..BASE },
     Def { id: "sniper", name: "Снайперская «Сокол»", short: "«Сокол»", price: 4200, dmg: 115.0, head: 4.0, legs: 0.75, rate: 1.4, auto: false,
         mag: 5, res: 20, reload: 3.4, base: 0.07, scoped: Some(0.0007), mv: 0.14, jump: 0.25, per: 0.0, max: 0.0, recover: 1.0,
-        speed: 0.84, pen: 0.95, kick: 0.03, range: 0.99, reward: 150, ..BASE },
-    Def { id: "shotgun", name: "Дробовик «Кувалда»", short: "«Кувалда»", price: 1700, dmg: 15.0, head: 2.0, legs: 0.75, rate: 0.85, auto: false,
-        mag: 7, res: 28, reload: 2.8, base: 0.012, mv: 0.015, jump: 0.05, recover: 0.5, speed: 0.95, pen: 0.5, kick: 0.028, range: 0.55,
-        reward: 600, pellets: 9, cone: 0.055, ..BASE },
-    Def { id: "poker", name: "Кочерга", short: "кочерга", dmg: 50.0, head: 1.6, legs: 0.8, rate: 0.55, speed: 1.06, pen: 0.85, reward: 900,
+        speed: 0.84, pen: 0.95, kick: kick(2.2, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0), range: 0.99, reward: 150, ..BASE },
+    Def { id: "shotgun", name: "Дробовик «Кувалда»", short: "«Кувалда»", price: 1700, dmg: 15.0, head: 2.0, legs: 0.75, rate: 0.88, auto: false,
+        mag: 7, res: 28, reload: 0.5, base: 0.012, mv: 0.015, jump: 0.05, recover: 0.5, speed: 0.92, pen: 0.5,
+        kick: kick(4.6, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0), range: 0.55, reward: 600, pellets: 9, cone: 0.055, shells: true, ..BASE },
+    Def { id: "poker", name: "Кочерга", short: "кочерга", dmg: 50.0, head: 1.6, legs: 0.8, rate: 0.55, speed: 1.0, pen: 0.85, reward: 900,
         reach: 2.0, ..BASE },
 ];
 pub const ALL_WPN: [Wpn; 6] = [Wpn::Pistol, Wpn::Smg, Wpn::Rifle, Wpn::Sniper, Wpn::Shotgun, Wpn::Poker];
@@ -133,10 +151,17 @@ pub struct Inventory {
     pub smoke: i32,
     /// Набор для разминирования.
     pub kit: bool,
+    /// Куда отдача увела ствол: вверх и вправо, градусы.
+    pub punch: [f64; 2],
+    /// Сколько выстрелов подряд сделано: чем больше, тем сильнее отдача.
+    pub streak: f64,
+    /// Сейчас ведёт вправо.
+    pub right: bool,
 }
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { cur: Slot::S, p: None, s: Some(Ammo::full(Wpn::Pistol)), cd: 0.0, rl: 0.0, sa: 0.0, sc: false, fh: false, ah: false, frag: 0, smoke: 0, kit: false }
+        Inventory { cur: Slot::S, p: None, s: Some(Ammo::full(Wpn::Pistol)), cd: 0.0, rl: 0.0, sa: 0.0, sc: false, fh: false, ah: false, frag: 0, smoke: 0, kit: false,
+            punch: [0.0; 2], streak: 0.0, right: false }
     }
 }
 impl Inventory {
@@ -174,6 +199,31 @@ impl Inventory {
         self.rl = 0.0;
         self.sc = false;
         self.sa = 0.0;
+    }
+    /// Отдача после выстрела; seq — номер команды, чтобы сервер и клиент получили одно и то же.
+    fn recoil(&mut self, k: &Kick, id: i32, seq: i32) {
+        self.streak = (self.streak + 1.0).min(15.0);
+        let n = self.streak - 1.0;
+        self.punch[0] = (self.punch[0] + k.up + k.up_add * n).min(k.up_max.max(k.up));
+        if k.side > 0.0 {
+            let side = k.side + k.side_add * n;
+            self.punch[1] = (self.punch[1] + if self.right { side } else { -side }).clamp(-k.side_max, k.side_max);
+            if hash01(id, seq, 77) * k.flip < 1.0 {
+                self.right = !self.right;
+            }
+        }
+    }
+    /// Ствол возвращается: чем дальше увело, тем быстрее.
+    fn settle(&mut self) {
+        let l = crate::hypot2(self.punch[0], self.punch[1]);
+        if l > 0.0 {
+            let k = (l - (10.0 + l * 0.5) * DT).max(0.0) / l;
+            self.punch = self.punch.map(|v| v * k);
+        }
+    }
+    /// Куда на самом деле смотрит ствол.
+    pub fn aim(&self, yaw: f64, pitch: f64) -> [f64; 2] {
+        [yaw - self.punch[1].to_radians(), (pitch + self.punch[0].to_radians()).min(1.55)]
     }
 }
 
@@ -218,8 +268,8 @@ pub fn current_spread(inv: &Inventory, b: &Body) -> f64 {
     let sp = b.speed();
     if !b.g {
         s += def.jump;
-    } else if sp > 1.4 {
-        s += def.mv * (sp / 5.0).min(1.0);
+    } else if sp > STEADY {
+        s += def.mv;
     }
     if b.c && b.g {
         s *= 0.75;
@@ -238,8 +288,12 @@ pub struct Fire {
 pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
     let inv = &mut p.inv;
     let k = cmd.k;
-    inv.cd = (inv.cd - DT).max(0.0);
-    inv.sa = (inv.sa - inv.def().recover * DT).max(0.0);
+    inv.cd -= DT;
+    // остаток округления не должен стоить лишнего такта
+    if inv.cd < 1e-6 {
+        inv.cd = 0.0;
+    }
+    inv.settle();
     // смена оружия
     let mut want = None;
     if k & key::W1 != 0 && inv.cur != Slot::P && inv.p.is_some() {
@@ -260,6 +314,13 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
     }
     let def = inv.def();
     let fire = k & key::FIRE != 0;
+    if inv.cd <= 0.0 {
+        // точность возвращается только в паузе между очередями
+        inv.sa = (inv.sa - def.recover * DT).max(0.0);
+        if !fire {
+            inv.streak = (inv.streak - 20.0 * DT).max(0.0);
+        }
+    }
     if inv.cur == Slot::K {
         let hit = fire && !p.frozen && inv.cd <= 0.0;
         if hit {
@@ -287,10 +348,16 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
         inv.rl -= DT;
         if inv.rl <= 0.0 {
             inv.rl = 0.0;
-            let take = (def.mag - w.mag).min(w.res);
+            let take = (def.mag - w.mag).min(w.res).min(if def.shells { 1 } else { def.mag });
             w.mag += take;
             w.res -= take;
+            if def.shells && w.mag < def.mag && w.res > 0 {
+                inv.rl = def.reload;
+            }
         }
+    }
+    if def.shells && fire && !inv.fh && w.mag > 0 {
+        inv.rl = 0.0;
     }
     let mut shot = None;
     if fire && !p.frozen && inv.cd <= 0.0 && inv.rl <= 0.0 && (def.auto || !inv.fh) {
@@ -304,9 +371,11 @@ pub fn weapon_step(p: &mut Sim, cmd: &Cmd) -> Option<Fire> {
             w.mag -= 1;
             inv.cd = def.rate;
             let spread = current_spread(inv, &p.body) + def.cone;
-            let dirs = (0..def.pellets as u32).map(|i| spread_dir(cmd.yaw, cmd.pitch, spread, p.id, cmd.seq, i * 2)).collect();
+            let [yaw, pitch] = inv.aim(cmd.yaw, cmd.pitch);
+            let dirs = (0..def.pellets as u32).map(|i| spread_dir(yaw, pitch, spread, p.id, cmd.seq, i * 2)).collect();
             shot = Some(Fire { wpn: w.id, dirs });
             inv.sa = def.max.min(inv.sa + def.per);
+            inv.recoil(&def.kick, p.id, cmd.seq);
             if def.scoped.is_some() {
                 inv.sc = false;
             }

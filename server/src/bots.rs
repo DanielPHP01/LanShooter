@@ -1,5 +1,9 @@
 //! Боты. Налётчики маршрутами подходят к выбранному месту, закладывают заряд и стерегут его; охрана держит точки,
-//! а после закладки идёт обезвреживать. Врага видят лучом (дым мешает), реагируют с задержкой, целятся с ошибкой.
+//! а после закладки идёт обезвреживать.
+//!
+//! Честность: бот знает о враге только то, что видел и слышал. Замечает не сразу, а тем дольше, чем враг дальше и чем
+//! ближе к краю зрения; реагирует с задержкой, ведёт цель с отставанием, рука дрожит всегда, а не только в первый миг.
+//! За стеной и в дыму целится туда, где видел врага последний раз, и не стреляет. Числа по сложности — в LEVELS.
 use crate::game::{Charge, Game, Phase, DEFUSE_R, ROUND};
 use crate::rng::Rng;
 use osobnyak_core::movement::{key, Body, Cmd, DT};
@@ -45,7 +49,7 @@ pub struct Bot {
     seq: i32,
     /// Личная меткость от 0 до 1; итог зависит ещё и от сложности.
     talent: f64,
-    skill: f64,
+    lv: &'static Level,
     yaw: f64,
     pitch: f64,
     path: Option<Vec<P3>>,
@@ -57,6 +61,12 @@ pub struct Bot {
     react: f64,
     lost_t: f64,
     last_seen: Option<P3>,
+    /// Кого начал замечать и насколько (на единице — заметил).
+    notice: Option<(i32, f64)>,
+    /// Точка, которую ведёт прицелом: отстаёт от живой цели.
+    track: P3,
+    /// Сколько уже держит эту цель на прицеле.
+    on_t: f64,
     /// Услышал или почувствовал: куда смотреть и сколько ещё.
     alert: Option<(P3, f64)>,
     hurt_t: f64,
@@ -67,10 +77,13 @@ pub struct Bot {
     unstick_dir: f64,
     burst: f64,
     pause: f64,
-    semi: bool,
     alt_prev: bool,
-    aim_off: [f64; 2],
+    /// Ошибка руки сейчас и та, к которой она плывёт.
+    err: [f64; 2],
+    err_to: [f64; 2],
+    err_t: f64,
     aim_head: bool,
+    dodges: bool,
     strafe_t: f64,
     strafe_dir: f64,
     crouch_fight: bool,
@@ -87,32 +100,78 @@ pub struct Bot {
     toss: Option<P3>,
 }
 
-/// Разброс меткости и прибавка к времени реакции по сложности.
-const SKILL: [(f64, f64, f64); 3] = [(0.1, 0.4, 0.28), (0.45, 0.9, 0.0), (0.85, 1.12, -0.06)];
+/// Чем отличаются лёгкие, обычные и сильные боты.
+pub struct Level {
+    /// Косинус половины поля зрения и дальность, м.
+    fov: f64,
+    range: f64,
+    /// За сколько замечает врага прямо перед собой в 12 метрах, с.
+    notice: f64,
+    /// Сколько потом собирается с выстрелом, с.
+    react: [f64; 2],
+    /// Самый быстрый поворот, рад/с, и как резко доводит прицел, 1/с.
+    turn: f64,
+    pull: f64,
+    /// Дрожание руки, рад.
+    err: f64,
+    /// Отставание от движущейся цели, с.
+    lag: f64,
+    /// Как часто целится в голову.
+    head: f64,
+    /// Какую долю отдачи гасит.
+    comp: f64,
+    burst: [f64; 2],
+    pause: [f64; 2],
+    /// Как часто уклоняется в перестрелке.
+    dodge: f64,
+    /// Как далеко слышит выстрелы, м, и как точно понимает, откуда, рад.
+    hear: f64,
+    deaf: f64,
+    nade: f64,
+}
+pub static LEVELS: [Level; 3] = [
+    Level { fov: 0.68, range: 42.0, notice: 0.5, react: [0.45, 0.8], turn: 3.0, pull: 5.0, err: 0.05, lag: 0.17, head: 0.0, comp: 0.1,
+        burst: [0.15, 0.35], pause: [0.5, 1.0], dodge: 0.0, hear: 16.0, deaf: 0.5, nade: 0.08 },
+    Level { fov: 0.55, range: 58.0, notice: 0.28, react: [0.3, 0.5], turn: 5.0, pull: 9.0, err: 0.027, lag: 0.1, head: 0.08, comp: 0.5,
+        burst: [0.2, 0.45], pause: [0.3, 0.55], dodge: 0.4, hear: 24.0, deaf: 0.28, nade: 0.3 },
+    Level { fov: 0.4, range: 75.0, notice: 0.13, react: [0.18, 0.32], turn: 8.5, pull: 15.0, err: 0.013, lag: 0.05, head: 0.25, comp: 0.85,
+        burst: [0.25, 0.6], pause: [0.15, 0.32], dodge: 0.8, hear: 30.0, deaf: 0.12, nade: 0.6 },
+];
 
 impl Bot {
     pub fn new(rng: &mut Rng) -> Bot {
         Bot {
-            seq: 0, talent: rng.f(), skill: 0.6, yaw: 0.0, pitch: 0.0, path: None, pi: 0, goal: None, repath_t: 0.0, target: None,
-            react: 0.0, lost_t: 0.0, last_seen: None, alert: None, hurt_t: 0.0, stuck_t: 0.0, stuck_n: 0, last_pos: None, unstick_t: 0.0,
-            unstick_dir: 1.0, burst: 0.0, pause: 0.0, semi: false, alt_prev: false, aim_off: [0.0; 2], aim_head: false, strafe_t: 0.0,
+            seq: 0, talent: rng.f(), lv: &LEVELS[0], yaw: 0.0, pitch: 0.0, path: None, pi: 0, goal: None, repath_t: 0.0, target: None,
+            react: 0.0, lost_t: 0.0, last_seen: None, notice: None, track: [0.0; 3], on_t: 0.0, alert: None, hurt_t: 0.0, stuck_t: 0.0, stuck_n: 0, last_pos: None, unstick_t: 0.0,
+            unstick_dir: 1.0, burst: 0.0, pause: 0.0, alt_prev: false, err: [0.0; 2], err_to: [0.0; 2], err_t: 0.0, aim_head: false, dodges: false, strafe_t: 0.0,
             strafe_dir: 1.0, crouch_fight: false, mode: Mode::Route, route: 0, wp: 0, hold: None, hold_until: 0.0, search_t: 0.0,
             guard_t: 0.0, look_yaw: 0.0, look_t: 0.0, toss: None,
         }
     }
+    #[cfg(test)]
+    pub fn face(&mut self, yaw: f64) {
+        self.yaw = yaw;
+    }
     pub fn on_spawn(&mut self, g: &mut Game, me: usize) {
         let (seq, talent) = (self.seq, self.talent);
-        let (lo, hi, _) = SKILL[g.diff];
-        *self = Bot { seq, talent, skill: lo + (hi - lo) * talent, ..Bot::new(&mut g.rng) };
+        *self = Bot { seq, talent, lv: &LEVELS[g.diff], ..Bot::new(&mut g.rng) };
         self.yaw = g.players[me].sim.body.yaw;
         if g.players[me].team == 0 {
             self.route = if g.rng.chance(0.25) { g.rng.below(g.map.routes.len()) } else { g.push[g.rng.chance(0.4) as usize] };
         } else {
             let taken: Vec<usize> = g.players.iter().filter(|p| p.team == 1).filter_map(|p| p.bot.as_ref()?.hold).collect();
-            let free: Vec<usize> = (0..g.map.holds.len()).filter(|h| !taken.contains(h)).collect();
+            let mut free: Vec<usize> = (0..g.map.holds.len()).filter(|h| !taken.contains(h)).collect();
+            if taken.len() < 3 {
+                // первые трое стерегут места для заряда, остальные — подступы
+                let near = |h: usize| {
+                    g.map.sites.iter().map(|s| Nav::flat(g.map.holds[h].p, [(s.zone.x0 + s.zone.x1) / 2.0, 0.0, (s.zone.z0 + s.zone.z1) / 2.0])).fold(99.0, f64::min)
+                };
+                free.sort_by(|&a, &b| near(a).total_cmp(&near(b)));
+                free.truncate(5);
+            }
             self.hold = free.get(g.rng.below(free.len())).copied().or(Some(0));
             self.mode = Mode::Hold;
-            self.hold_until = g.rng.range(20.0, 55.0);
+            self.hold_until = g.rng.range(40.0, 85.0);
         }
     }
     pub fn buy(&mut self, g: &mut Game, me: usize) {
@@ -137,66 +196,109 @@ impl Bot {
             g.buy(me, "frag");
         }
     }
-    pub fn on_sound(&mut self, me: P3, at: P3) {
-        if self.target.is_none() && Nav::flat(at, me) <= 30.0 {
-            self.alert = Some((at, 2.5));
+    /// Насколько этот бот хуже (больше 1) или лучше среднего на своём уровне.
+    fn clumsy(&self) -> f64 {
+        1.25 - 0.5 * self.talent
+    }
+    /// Примерное место: направление с ошибкой, расстояние на глаз.
+    fn vague(rng: &mut Rng, me: P3, at: P3, off: f64) -> P3 {
+        let (s, c) = rng.range(-off, off).sin_cos();
+        let k = rng.range(0.7, 1.3);
+        let (dx, dz) = (at[0] - me[0], at[2] - me[2]);
+        [me[0] + (dx * c - dz * s) * k, at[1], me[2] + (dx * s + dz * c) * k]
+    }
+    pub fn on_sound(&mut self, rng: &mut Rng, me: P3, at: P3) {
+        if self.target.is_none() && Nav::flat(at, me) <= self.lv.hear {
+            self.alert = Some((Self::vague(rng, me, at, self.lv.deaf), 2.5));
         }
     }
-    pub fn on_hurt(&mut self, from: P3) {
+    pub fn on_hurt(&mut self, rng: &mut Rng, me: P3, from: P3) {
         self.hurt_t = 1.5;
         if self.target.is_none() {
-            self.alert = Some(([from[0], from[1] + 1.4, from[2]], 3.0));
+            self.alert = Some((Self::vague(rng, me, [from[0], from[1] + 1.4, from[2]], self.lv.deaf * 0.8), 3.0));
         }
     }
 
+    /// Что бот видит у врага прямо сейчас: голову и грудь.
+    pub fn sight(g: &Game, eye: P3, q: &Body) -> [Option<P3>; 2] {
+        let (head, chest) = if q.c { (1.0, 0.7) } else { (1.6, 1.15) };
+        [head, chest].map(|h| {
+            let p = [q.x, q.y + h, q.z];
+            (g.world.visible(eye, p) && !g.smoked(eye, p)).then_some(p)
+        })
+    }
+
+    /// Ищет врагов глазами, раз в 0,1 с.
     fn perceive(&mut self, g: &mut Game, me: usize) {
+        const STEP: f64 = 0.1;
         let my = &g.players[me];
         let (b, team) = (my.sim.body, my.team);
         let eye = b.eye();
         let (fx, fz) = (-self.yaw.sin(), -self.yaw.cos());
-        let mut best: Option<(f64, i32, P3)> = None;
+        let mut best: Option<(f64, i32, f64, P3)> = None;
         for q in g.players.iter().filter(|q| q.alive && q.team != team) {
             let qb = &q.sim.body;
             let (dx, dz) = (qb.x - b.x, qb.z - b.z);
             let d = hypot3(dx, dz, qb.y - b.y);
-            if d > 75.0 || best.is_some_and(|(bd, ..)| d >= bd) {
+            let front = (dx * fx + dz * fz) / hypot2(dx, dz).max(0.01);
+            // вплотную чувствует и сбоку, но не спиной
+            let edge = if d < 2.5 { self.lv.fov - 0.5 } else { self.lv.fov };
+            if d > self.lv.range || front < edge || best.is_some_and(|(bd, ..)| d >= bd) {
                 continue;
             }
-            let wide = self.hurt_t > 0.0 || self.target == Some(q.sim.id) || d < 4.0;
-            if !wide && (dx * fx + dz * fz) / hypot2(dx, dz).max(0.01) < 0.25 {
-                continue;
-            }
-            let (head, chest) = if qb.c { (1.0, 0.7) } else { (1.55, 1.1) };
-            let sees = |h: f64| g.world.visible(eye, [qb.x, qb.y + h, qb.z]) && !g.smoked(eye, [qb.x, qb.y + h, qb.z]);
-            if sees(head) || sees(chest) {
-                best = Some((d, q.sim.id, q.pos()));
+            let seen = Self::sight(g, eye, qb);
+            if let Some(p) = seen[1].or(seen[0]) {
+                // дальний, сидящий, неподвижный и у края зрения заметен хуже
+                let mut slow = (d / 12.0).clamp(0.4, 3.5) * (1.0 + 2.0 * (1.0 - front));
+                if qb.c || qb.speed() < 0.5 {
+                    slow *= 1.4;
+                }
+                if seen[1].is_none() {
+                    slow *= 1.5;
+                }
+                if self.mode == Mode::Hold && self.arrived(&b) {
+                    // ждёт врага именно здесь
+                    slow *= 0.35;
+                }
+                if self.hurt_t > 0.0 || self.alert.is_some_and(|a| a.1 > 0.0) {
+                    slow *= 0.6;
+                }
+                best = Some((d, q.sim.id, slow, p));
             }
         }
-        if let Some((_, id, pos)) = best {
-            if self.target != Some(id) {
-                self.target = Some(id);
-                self.react = g.rng.range(0.22, 0.4) + (1.0 - self.skill) * 0.3 + SKILL[g.diff].2;
-                let e = 0.09 * (1.2 - self.skill).max(0.03);
-                self.aim_off = [g.rng.range(-e, e), g.rng.range(-e, e) * 0.6];
-                self.aim_head = g.rng.chance(0.15 + 0.35 * self.skill);
-                self.crouch_fight = g.rng.chance(0.3);
+        let Some((_, id, slow, p)) = best else {
+            self.notice = self.notice.map(|(i, k)| (i, k - STEP / 1.5)).filter(|n| n.1 > 0.0);
+            return;
+        };
+        if self.target == Some(id) {
+            return;
+        }
+        let k = self.notice.map_or(0.0, |(i, k)| if i == id { k } else { k * 0.5 }) + STEP / (self.lv.notice * slow * self.clumsy());
+        self.notice = Some((id, k));
+        // на текущую цель смотрит, пока та на виду; другого врага берёт, когда заметит
+        if k >= 1.0 && (self.target.is_none() || self.lost_t > 0.2) {
+            self.target = Some(id);
+            let ready = if self.mode == Mode::Hold && self.arrived(&b) { 0.55 } else { 1.0 };
+            self.react = g.rng.range(self.lv.react[0], self.lv.react[1]) * self.clumsy() * ready;
+            (self.on_t, self.lost_t, self.err_t, self.burst) = (0.0, 0.0, 0.0, 0.0);
+            self.track = p;
+            self.aim_head = g.rng.chance(self.lv.head);
+            self.dodges = g.rng.chance(self.lv.dodge);
+            self.crouch_fight = g.rng.chance(0.3);
+            self.notice = None;
+        }
+    }
+    /// Враг пропал из виду: идёт проверить место, где его видел.
+    fn lose(&mut self, g: &mut Game, me: usize) {
+        self.target = None;
+        if let Some(p) = self.last_seen {
+            let my = &g.players[me];
+            if my.sim.inv.frag > 0 && (7.0..20.0).contains(&Nav::flat(p, my.pos())) && g.rng.chance(self.lv.nade) {
+                self.toss = Some(p);
             }
-            self.lost_t = 0.0;
-            self.last_seen = Some(pos);
-        } else if self.target.is_some() {
-            self.lost_t += 0.1;
-            if self.lost_t > 1.2 {
-                self.target = None;
-                if let Some(p) = self.last_seen {
-                    let d = Nav::flat(p, [b.x, b.y, b.z]);
-                    if my.sim.inv.frag > 0 && (7.0..20.0).contains(&d) && g.rng.chance(0.6) {
-                        self.toss = Some(p);
-                    }
-                    self.set_goal(p);
-                    self.mode = Mode::Search;
-                    self.search_t = 6.0;
-                }
-            }
+            self.set_goal(p);
+            self.mode = Mode::Search;
+            self.search_t = 6.0;
         }
     }
 
@@ -406,6 +508,16 @@ impl Bot {
         if target.is_none() {
             self.target = None;
         }
+        // видна ли цель в этот самый миг: без этого не стреляет и не знает, куда она пошла
+        let sight = target.map_or([None; 2], |tb| Self::sight(g, b.eye(), &tb));
+        let spotted = sight[0].or(sight[1]).is_some();
+        if target.is_some() && !spotted {
+            self.lost_t += DT;
+            if self.lost_t > 1.2 {
+                self.lose(g, me);
+            }
+        }
+        let target = target.filter(|_| self.target.is_some());
         if let Some(a) = ammo.filter(|a| a.res > 0) {
             if a.mag == 0 || (target.is_none() && heavy && (a.mag as f64) < def.mag as f64 * 0.5) {
                 k |= key::RELOAD;
@@ -435,25 +547,40 @@ impl Bot {
         }
 
         if let Some(tb) = target {
-            let aim = match (self.aim_head, tb.c) {
-                (true, true) => 1.02,
-                (true, false) => 1.6,
-                (false, true) => 0.75,
-                (false, false) => 1.2,
-            };
-            look = Some([tb.x, tb.y + aim, tb.z]);
-            self.react -= DT;
-            let decay = (-2.2 * DT * (0.5 + self.skill)).exp();
-            self.aim_off = self.aim_off.map(|v| v * decay);
+            if spotted {
+                let at = if self.aim_head { sight[0].or(sight[1]) } else { sight[1].or(sight[0]) }.unwrap_or(self.track);
+                if self.lost_t > 0.25 {
+                    // враг спрятался и вышел снова: опять нужно время
+                    self.react = g.rng.range(self.lv.react[0], self.lv.react[1]) * 0.75 * self.clumsy();
+                    self.on_t = 0.0;
+                }
+                (self.lost_t, self.last_seen) = (0.0, Some([tb.x, tb.y, tb.z]));
+                let f = 1.0 - (-DT / self.lv.lag).exp();
+                self.track = std::array::from_fn(|k| self.track[k] + (at[k] - self.track[k]) * f);
+                self.react -= DT;
+                self.on_t += DT;
+            }
+            look = Some(self.track);
+            // рука плывёт от одной ошибки к другой; первые мгновения промахивается сильнее
+            self.err_t -= DT;
+            if self.err_t <= 0.0 {
+                self.err_t = g.rng.range(0.35, 0.8);
+                let e = self.lv.err * self.clumsy() * (1.0 + 1.3 * (-self.on_t / 0.7).exp());
+                let (s, c) = g.rng.range(0.0, TAU).sin_cos();
+                let r = e * g.rng.range(0.25, 1.4);
+                self.err_to = [c * r, s * r * 0.7];
+            }
+            let f = 1.0 - (-DT * 6.0).exp();
+            self.err = std::array::from_fn(|k| self.err[k] + (self.err_to[k] - self.err[k]) * f);
             let dist = hypot2(tb.x - b.x, tb.z - b.z);
-            // уклонение
+            // уклонение: бежит в паузе между очередями, стреляет стоя
             self.strafe_t -= DT;
             if self.strafe_t <= 0.0 {
                 self.strafe_t = g.rng.range(0.4, 1.1);
                 self.strafe_dir = g.rng.sign();
             }
             let scope = def.scoped.is_some();
-            if !scope && dist > 4.0 && self.skill > 0.55 {
+            if self.dodges && !scope && dist > 4.0 && self.burst <= 0.0 && self.pause > 0.12 {
                 k |= if self.strafe_dir > 0.0 { key::R } else { key::L };
             }
             if self.crouch_fight && dist > 12.0 && !scope {
@@ -465,7 +592,7 @@ impl Bot {
         } else if let Some((at, t)) = self.alert.filter(|a| a.1 > 0.0) {
             self.alert = Some((at, t - DT));
             look = Some(at);
-            if self.mode == Mode::Hold && t < 0.5 && g.rng.chance(0.02) {
+            if self.mode == Mode::Hold && t < 0.5 && g.rng.chance(0.006) {
                 self.mode = Mode::Search;
                 self.search_t = 6.0;
                 self.set_goal([at[0], at[1] - 1.4, at[2]]);
@@ -525,8 +652,8 @@ impl Bot {
         // поворот
         let (mut want_yaw, mut want_pitch) = (self.yaw, 0.0);
         if let Some(l) = look {
-            want_yaw = (-(l[0] - b.x)).atan2(-(l[2] - b.z)) + self.aim_off[0];
-            want_pitch = (l[1] - b.eye()[1]).atan2(hypot2(l[0] - b.x, l[2] - b.z)) + self.aim_off[1];
+            want_yaw = (-(l[0] - b.x)).atan2(-(l[2] - b.z)) + self.err[0];
+            want_pitch = (l[1] - b.eye()[1]).atan2(hypot2(l[0] - b.x, l[2] - b.z)) + self.err[1];
         } else if let Some(m) = move_to {
             want_yaw = (-(m[0] - b.x)).atan2(-(m[2] - b.z));
         }
@@ -540,21 +667,27 @@ impl Bot {
                 self.toss = None;
             }
         }
-        let turn = if target.is_some() { 9.0 } else { 5.0 } * (0.6 + self.skill * 0.6) * DT;
-        self.yaw = wrap(self.yaw + wrap(want_yaw - self.yaw).clamp(-turn, turn));
-        self.pitch += (want_pitch - self.pitch).clamp(-turn, turn);
+        if target.is_some() {
+            // гасит отдачу мышью, насколько умеет
+            want_yaw += inv.punch[1].to_radians() * self.lv.comp;
+            want_pitch -= inv.punch[0].to_radians() * self.lv.comp;
+        }
+        let (top, pull) = if target.is_some() { (self.lv.turn, self.lv.pull) } else { (4.5, 10.0) };
+        let turn = |d: f64| (d * (pull * DT).min(1.0)).clamp(-top * DT, top * DT);
+        self.yaw = wrap(self.yaw + turn(wrap(want_yaw - self.yaw)));
+        self.pitch += turn(want_pitch - self.pitch);
 
         // стрельба
-        if let Some(tb) = target.filter(|_| self.react <= 0.0 && fighting) {
-            let err = wrap(want_yaw - self.aim_off[0] - self.yaw).abs() + (want_pitch - self.aim_off[1] - self.pitch).abs();
+        if let Some(tb) = target.filter(|_| spotted && self.react <= 0.0 && fighting) {
+            let err = wrap(want_yaw - self.yaw).abs() + (want_pitch - self.pitch).abs();
             let dist = hypot2(tb.x - b.x, tb.z - b.z);
             let scope = def.scoped.is_some();
-            let tol = if scope { 0.02 } else { (0.6 / dist.max(1.0)).max(0.04) };
+            let tol = if scope { 0.012 } else { (0.6 / dist.max(1.0)).max(0.04) };
             if scope && !inv.sc && dist > 7.0 && inv.cd <= 0.0 {
                 if !self.alt_prev {
                     k |= key::ALT;
                 }
-            } else if err < tol + hypot2(self.aim_off[0], self.aim_off[1]) && (def.pellets == 1 || dist < 20.0) {
+            } else if err < tol && (def.pellets == 1 || dist < 20.0) {
                 if def.auto {
                     if self.burst > 0.0 {
                         k |= key::FIRE;
@@ -562,16 +695,17 @@ impl Bot {
                     } else {
                         self.pause -= DT;
                         if self.pause <= 0.0 {
-                            let far = dist > 22.0;
-                            self.burst = if far { g.rng.range(0.12, 0.25) } else { g.rng.range(0.35, 0.7) };
-                            self.pause = if far { g.rng.range(0.25, 0.45) } else { g.rng.range(0.15, 0.3) };
+                            // далеко стреляет короче
+                            let far = if dist > 20.0 { 0.55 } else { 1.0 };
+                            self.burst = g.rng.range(self.lv.burst[0], self.lv.burst[1]) * far;
+                            self.pause = g.rng.range(self.lv.pause[0], self.lv.pause[1]);
                         }
                     }
-                } else {
-                    self.semi = !self.semi;
-                    if self.semi && inv.cd <= 0.0 {
-                        k |= key::FIRE;
-                    }
+                } else if self.pause > 0.0 {
+                    self.pause -= DT;
+                } else if inv.cd <= 0.0 && !inv.fh {
+                    k |= key::FIRE;
+                    self.pause = g.rng.range(self.lv.pause[0], self.lv.pause[1]) * 0.6;
                 }
             }
         }

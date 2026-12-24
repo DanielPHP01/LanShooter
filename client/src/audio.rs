@@ -108,6 +108,12 @@ impl Sfx {
             au_noise(0.0, 0.07, rnd(900.0, 1200.0), 200.0, 1.5, BAND, 0.9);
         }
     }
+    /// Приземление: чем быстрее падал, тем громче.
+    pub fn land(&self, speed: f64) {
+        if self.out(None, 0.0, (speed * 0.06).min(0.5), 0.0) {
+            au_noise(0.0, 0.11, 420.0, 120.0, 1.0, LOW, 1.2);
+        }
+    }
     pub fn impact(&self, at: [f64; 2]) {
         if self.out(Some(at), 25.0, 0.35, 0.0) {
             au_noise(0.0, 0.05, 3500.0, 1500.0, 2.0, BAND, 0.8);

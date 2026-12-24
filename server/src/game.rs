@@ -329,7 +329,7 @@ impl Game {
             p.money = MAX_MONEY;
         }
         let inv = &mut p.sim.inv;
-        (inv.cd, inv.rl, inv.sc, inv.sa) = (0.0, 0.0, false, 0.0);
+        (inv.cd, inv.rl, inv.sc, inv.sa, inv.punch, inv.streak) = (0.0, 0.0, false, 0.0, [0.0; 2], 0.0);
         self.with_bot(i, |b, g| b.on_spawn(g, i));
     }
     /// Даёт боту ход: мозг вынимается, поэтому он может свободно читать и менять игру.
@@ -712,7 +712,7 @@ impl Game {
                     for q in self.players.iter_mut().filter(|q| q.alive && q.team != team && hypot3(q.pos()[0] - at[0], q.pos()[1] - at[1], q.pos()[2] - at[2]) < 16.0) {
                         let me = q.pos();
                         if let Some(b) = &mut q.bot {
-                            b.on_sound(me, [at[0], at[1] + 1.0, at[2]]);
+                            b.on_sound(&mut self.rng, me, [at[0], at[1] + 1.0, at[2]]);
                         }
                     }
                 }
@@ -903,7 +903,7 @@ impl Game {
             for q in self.players.iter_mut().filter(|q| q.alive && q.team != team) {
                 let at = q.pos();
                 if let Some(b) = &mut q.bot {
-                    b.on_sound(at, o);
+                    b.on_sound(&mut self.rng, at, o);
                 }
             }
         }
@@ -928,14 +928,18 @@ impl Game {
             q.armor = round_half_up(q.armor as f64 - ar).max(0.0) as i32;
             dmg = hp;
         }
+        // попадание сбивает с шага
+        q.sim.body.vx *= 0.55;
+        q.sim.body.vz *= 0.55;
         let d = if q.god { 0 } else { round_half_up(dmg + bare).max(1.0) as i32 };
         let taken = d.min(q.hp);
         q.hp -= d;
         let (vid, dead) = (q.sim.id, q.hp <= 0);
         let aid = by.unwrap_or(0);
         self.ev.push(format!("{{\"e\":\"hit\",\"v\":{vid},\"a\":{aid},\"d\":{d},\"z\":{},\"ax\":{},\"az\":{}}}", head as u8, r2(from[0]), r2(from[2])));
+        let me = q.pos();
         if let Some(b) = &mut q.bot {
-            b.on_hurt(from);
+            b.on_hurt(&mut self.rng, me, from);
         }
         if let Some(a) = by.filter(|&a| a != vid).and_then(|a| self.idx(a)) {
             self.players[a].round_dmg += taken;
@@ -1079,8 +1083,8 @@ impl Game {
         for (i, p) in self.players.iter().enumerate().filter(|(_, p)| !p.is_bot) {
             let b = &p.sim.body;
             let me = format!(
-                "{{\"q\":{},\"b\":[{},{},{},{},{},{},{},{},{}],\"i\":{},\"hp\":{},\"ar\":{},\"m\":{},\"al\":{},\"fz\":{},\"bz\":{},\"u\":{},\"cu\":{}}}}}",
-                p.last_seq, b.x, b.y, b.z, b.vx, b.vy, b.vz, b.g as u8, b.c as u8, b.jh as u8, pack_inv(&p.sim.inv),
+                "{{\"q\":{},\"b\":[{},{},{},{},{},{},{},{},{},{}],\"i\":{},\"hp\":{},\"ar\":{},\"m\":{},\"al\":{},\"fz\":{},\"bz\":{},\"u\":{},\"cu\":{}}}}}",
+                p.last_seq, b.x, b.y, b.z, b.vx, b.vy, b.vz, b.g as u8, b.c as u8, b.jh as u8, b.tired, pack_inv(&p.sim.inv),
                 p.hp, p.armor, p.money, p.alive as u8, p.sim.frozen as u8, self.can_buy(i) as u8, r3(p.using),
                 self.use_time(i).is_some() as u8
             );
@@ -1107,14 +1111,16 @@ fn pack_inv(inv: &Inventory) -> String {
         Slot::K => "k",
     };
     format!(
-        "[\"{cur}\",{},{},{:.4},{:.4},{:.5},{},{},{},{},{},{}]",
-        am(&inv.p), am(&inv.s), inv.cd, inv.rl, inv.sa, inv.sc as u8, inv.fh as u8, inv.ah as u8, inv.frag, inv.smoke, inv.kit as u8
+        "[\"{cur}\",{},{},{:.4},{:.4},{:.5},{},{},{},{},{},{},{:.4},{:.4},{:.3},{}]",
+        am(&inv.p), am(&inv.s), inv.cd, inv.rl, inv.sa, inv.sc as u8, inv.fh as u8, inv.ah as u8, inv.frag, inv.smoke, inv.kit as u8,
+        inv.punch[0], inv.punch[1], inv.streak, inv.right as u8
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     fn game(seed: u64) -> (Game, i32, std::sync::mpsc::Receiver<Vec<u8>>) {
         let mut g = Game::new(Rng::new(seed), false, true);
@@ -1124,10 +1130,11 @@ mod tests {
     }
 
     /// Играет матчи ботами и считает, чем кончались раунды; последняя строка — всего убийств.
-    fn play(seeds: std::ops::Range<u64>) -> std::collections::BTreeMap<String, i32> {
+    fn play(seeds: std::ops::Range<u64>, diff: usize) -> std::collections::BTreeMap<String, i32> {
         let mut n = std::collections::BTreeMap::new();
         for seed in seeds {
             let (mut g, id, rx) = game(seed * 7919);
+            g.diff = diff;
             // место живого игрока занимает бот, чтобы никто не стоял столбом
             let me = g.idx(id).unwrap();
             let mut brain = Bot::new(&mut g.rng);
@@ -1162,7 +1169,7 @@ mod tests {
 
     #[test]
     fn bots_play_whole_matches() {
-        let n = play(1..3);
+        let n = play(1..3, 1);
         let kills = n["убийств"];
         let rounds: i32 = n.values().sum::<i32>() - kills;
         assert!(rounds >= 16 && kills > rounds * 4, "боты почти не воюют: {n:?}");
@@ -1172,7 +1179,12 @@ mod tests {
     #[test]
     #[ignore]
     fn balance() {
-        let t: Vec<_> = (0..8).map(|k| std::thread::spawn(move || play(k * 5 + 1..k * 5 + 6))).collect();
+        for diff in 0..3 {
+            balance_of(diff);
+        }
+    }
+    fn balance_of(diff: usize) {
+        let t: Vec<_> = (0..8).map(|k| std::thread::spawn(move || play(k * 3 + 1..k * 3 + 4, diff))).collect();
         let mut n = std::collections::BTreeMap::new();
         for (k, v) in t.into_iter().flat_map(|t| t.join().unwrap()) {
             *n.entry(k).or_insert(0) += v;
@@ -1180,7 +1192,7 @@ mod tests {
         let kills = n["убийств"];
         let rounds: i32 = n.values().sum::<i32>() - kills;
         let raid: i32 = ["заряд взорван", "охрана уничтожена"].iter().filter_map(|r| n.get(*r)).sum();
-        println!("раундов {rounds}, убийств на раунд {:.2}, налётчики выигрывают {} %, {n:?}", kills as f64 / rounds as f64, 100 * raid / rounds);
+        println!("сложность {diff}: раундов {rounds}, убийств на раунд {:.2}, налётчики выигрывают {} %, {n:?}", kills as f64 / rounds as f64, 100 * raid / rounds);
     }
 
     #[test]
@@ -1218,7 +1230,7 @@ mod tests {
             rx.try_iter().for_each(drop);
         }
         let run = (g.players[g.idx(id).unwrap()].sim.body.z - z0).abs();
-        assert!(run < 5.2 * 1.35, "за секунду пробежал {run} м");
+        assert!(run < osobnyak_core::movement::RUN_SPEED * 1.35, "за секунду пробежал {run} м");
     }
 
     /// Прокручивает время до нужной фазы.
@@ -1252,6 +1264,94 @@ mod tests {
         q.sim.body = Body::new(p[0], p[1], p[2], 0.0);
         let seq = q.last_queued + 1;
         g.on_message(id, &Json::parse(&format!("{{\"t\":\"c\",\"c\":[[{seq},{keys},0,0,0]]}}")).unwrap());
+    }
+
+    /// Бот против мишени: стоит, бегает поперёк или выглядывает на полсекунды раз в две.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Dummy {
+        Stand,
+        Strafe,
+        Peek,
+    }
+    /// Среднее время до первого попадания и до убийства (не больше 12 с) и доля попаданий.
+    fn range_test(diff: usize, dist: f64, kind: Dummy) -> [f64; 3] {
+        const N: u64 = 24;
+        let (mut first, mut dead, mut shots, mut hits) = (0.0, 0.0, 0, 0);
+        for seed in 0..N {
+            let (mut g, [a, b], _rx) = duel(100 + seed);
+            (g.diff, g.phase_t) = (diff, 100.0);
+            let (i, j) = (g.idx(a).unwrap(), g.idx(b).unwrap());
+            let mut brain = Bot::new(&mut g.rng);
+            brain.on_spawn(&mut g, j);
+            g.players[j].bot = Some(Box::new(brain));
+            g.players[j].sim.inv.give_primary(Wpn::Rifle);
+            let (mut hit_t, mut kill_t, mut hp) = (12.0, 12.0, 100);
+            for n in 0..720 {
+                let t = n as f64 * DT;
+                // мишень и стрелок стоят в переулке, прямая видимость сквозь ворота
+                let x = match kind {
+                    Dummy::Stand => -29.0,
+                    Dummy::Strafe => -29.0 + (t * 4.5 / 1.4 * 1.57).sin() * 1.4,
+                    Dummy::Peek => -28.5,
+                };
+                // спрятавшийся стоит за домом
+                let hidden = kind == Dummy::Peek && t % 2.0 >= 0.5;
+                let old = g.players[i].sim.body.x;
+                g.players[i].sim.body = Body { vx: (x - old) / DT, c: false, ..Body::new(x, 0.0, if hidden { 35.0 } else { -45.0 + dist }, 0.0) };
+                (g.players[i].hp, g.players[i].armor) = (100, 0);
+                let q = &mut g.players[j].sim;
+                (q.body.x, q.body.y, q.body.z, q.body.vx, q.body.vz) = (-29.0, 0.0, -45.0, 0.0, 0.0);
+                if n == 0 {
+                    g.with_bot(j, |b, _| b.face(PI));
+                }
+                g.phase = Phase::Live;
+                g.tick_n += 1;
+                g.players[i].hist.clear();
+                let cmd = g.with_bot(j, |b, g| b.think(g, j)).unwrap();
+                if cmd.k & key::FIRE != 0 {
+                    let sees = Bot::sight(&g, g.players[j].sim.body.eye(), &g.players[i].sim.body);
+                    assert!(sees[0].or(sees[1]).is_some(), "стреляет сквозь стену: сложность {diff}, {dist} м, {kind:?}, такт {n}");
+                }
+                let was = g.shots;
+                g.step(j, &cmd);
+                g.nades.clear();
+                shots += g.shots - was;
+                let d = 100 - g.players[i].hp;
+                if d > 0 {
+                    hits += 1;
+                    hp -= d;
+                    hit_t = t.min(hit_t);
+                    if hp <= 0 {
+                        kill_t = t;
+                        break;
+                    }
+                }
+                g.players[i].alive = true;
+            }
+            first += hit_t / N as f64;
+            dead += kill_t / N as f64;
+        }
+        [first, dead, 100.0 * hits as f64 / (shots as f64).max(1.0)]
+    }
+    #[test]
+    fn bots_are_fair() {
+        println!("сложность, метры, мишень: первое попадание, убийство, точность");
+        let cases: Vec<(Dummy, f64)> = [Dummy::Stand, Dummy::Strafe, Dummy::Peek].into_iter().flat_map(|k| [10.0, 20.0, 35.0].map(|d| (k, d))).collect();
+        let all: Vec<Vec<[f64; 3]>> = std::thread::scope(|s| {
+            let t: Vec<_> = cases.iter().map(|&(kind, dist)| s.spawn(move || (0..3).map(|d| range_test(d, dist, kind)).collect())).collect();
+            t.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (&(kind, dist), r) in cases.iter().zip(&all) {
+            for (d, r) in r.iter().enumerate() {
+                println!("{d} {dist:>4} {kind:?}: {:.2} с, {:.2} с, {:.0} %", r[0], r[1], r[2]);
+            }
+            assert!(r[0][1] >= r[1][1] && r[1][1] >= r[2][1], "сложность перепутана");
+            assert!(kind == Dummy::Peek || r[2][1] < 6.0, "сильный бот не попадает: {:?}", r[2]);
+            assert!(r[0][0] > 1.0 && r[1][0] > 0.6 && r[2][0] > 0.35, "реагирует быстрее человека");
+            if kind == Dummy::Peek {
+                assert!(r[0][1] > 6.0, "лёгкий бот успевает убить выглянувшего");
+            }
+        }
     }
 
     #[test]
