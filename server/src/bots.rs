@@ -39,8 +39,6 @@ pub enum Mode {
     Hold,
     /// Проверяет, где пропал враг.
     Search,
-    /// Обходит точки.
-    Hunt,
     /// Идёт прямо к врагам (разминка).
     Chase,
 }
@@ -90,7 +88,7 @@ pub struct Bot {
     pub mode: Mode,
     route: usize,
     wp: usize,
-    hold: Option<usize>,
+    pub hold: Option<usize>,
     hold_until: f64,
     search_t: f64,
     guard_t: f64,
@@ -98,7 +96,11 @@ pub struct Bot {
     look_t: f64,
     /// Хочет бросить гранату в эту точку.
     toss: Option<P3>,
+    /// Когда был зов напарника, который уже услышал.
+    heard: f64,
 }
+/// Как часто свободный охранник откликается на зов.
+const HELP: f64 = 0.4;
 
 /// Чем отличаются лёгкие, обычные и сильные боты.
 pub struct Level {
@@ -145,7 +147,7 @@ impl Bot {
             react: 0.0, lost_t: 0.0, last_seen: None, notice: None, track: [0.0; 3], on_t: 0.0, alert: None, hurt_t: 0.0, stuck_t: 0.0, stuck_n: 0, last_pos: None, unstick_t: 0.0,
             unstick_dir: 1.0, burst: 0.0, pause: 0.0, alt_prev: false, err: [0.0; 2], err_to: [0.0; 2], err_t: 0.0, aim_head: false, dodges: false, strafe_t: 0.0,
             strafe_dir: 1.0, crouch_fight: false, mode: Mode::Route, route: 0, wp: 0, hold: None, hold_until: 0.0, search_t: 0.0,
-            guard_t: 0.0, look_yaw: 0.0, look_t: 0.0, toss: None,
+            guard_t: 0.0, look_yaw: 0.0, look_t: 0.0, toss: None, heard: 0.0,
         }
     }
     #[cfg(test)]
@@ -159,20 +161,34 @@ impl Bot {
         if g.players[me].team == 0 {
             self.route = if g.rng.chance(0.25) { g.rng.below(g.map.routes.len()) } else { g.push[g.rng.chance(0.4) as usize] };
         } else {
-            let taken: Vec<usize> = g.players.iter().filter(|p| p.team == 1).filter_map(|p| p.bot.as_ref()?.hold).collect();
-            let mut free: Vec<usize> = (0..g.map.holds.len()).filter(|h| !taken.contains(h)).collect();
-            if taken.len() < 3 {
-                // первые трое стерегут места для заряда, остальные — подступы
-                let near = |h: usize| {
-                    g.map.sites.iter().map(|s| Nav::flat(g.map.holds[h].p, [(s.zone.x0 + s.zone.x1) / 2.0, 0.0, (s.zone.z0 + s.zone.z1) / 2.0])).fold(99.0, f64::min)
-                };
-                free.sort_by(|&a, &b| near(a).total_cmp(&near(b)));
-                free.truncate(5);
-            }
-            self.hold = free.get(g.rng.below(free.len())).copied().or(Some(0));
-            self.mode = Mode::Hold;
+            self.take_hold(g, None);
             self.hold_until = g.rng.range(40.0, 85.0);
         }
+    }
+    /// Прежнее дело кончилось: налётчик снова идёт к месту, охранник встаёт на ближайший пост.
+    fn back(&mut self, g: &mut Game, team: usize, here: P3) {
+        if team == 1 {
+            self.take_hold(g, Some(here));
+        } else {
+            (self.mode, self.goal) = (Mode::Site, None);
+        }
+    }
+    /// Занимает свободный пост поближе к точке at, а без неё — у мест для заряда.
+    fn take_hold(&mut self, g: &mut Game, at: Option<P3>) {
+        let taken: Vec<usize> = g.players.iter().filter(|p| p.team == 1 && p.alive).filter_map(|p| p.bot.as_ref()?.hold).collect();
+        let mut free: Vec<usize> = (0..g.map.holds.len()).filter(|h| !taken.contains(h) && Some(*h) != self.hold).collect();
+        let near = |h: usize| {
+            let p = g.map.holds[h].p;
+            match at {
+                Some(at) => Nav::flat(p, at) + (p[1] - at[1]).abs() * 2.0,
+                None => g.map.sites.iter().map(|s| Nav::flat(p, [(s.zone.x0 + s.zone.x1) / 2.0, 0.0, (s.zone.z0 + s.zone.z1) / 2.0])).fold(99.0, f64::min),
+            }
+        };
+        free.sort_by(|&a, &b| near(a).total_cmp(&near(b)));
+        free.truncate(if at.is_some() { 3 } else { 5 });
+        self.hold = free.get(g.rng.below(free.len())).copied().or(self.hold).or(Some(0));
+        self.mode = Mode::Hold;
+        self.goal = None;
     }
     pub fn buy(&mut self, g: &mut Game, me: usize) {
         let money = |g: &Game| g.players[me].money;
@@ -286,15 +302,28 @@ impl Bot {
             self.dodges = g.rng.chance(self.lv.dodge);
             self.crouch_fight = g.rng.chance(0.3);
             self.notice = None;
+            if team == 1 && g.call.is_none_or(|c| g.time - c.1 > 5.0) {
+                g.call = Some((p, g.time));
+                self.heard = g.time;
+            }
         }
     }
-    /// Враг пропал из виду: идёт проверить место, где его видел.
+    /// Враг пропал из виду: налётчик идёт проверить место, где его видел, охранник до закладки ждёт на посту.
     fn lose(&mut self, g: &mut Game, me: usize) {
         self.target = None;
         if let Some(p) = self.last_seen {
             let my = &g.players[me];
             if my.sim.inv.frag > 0 && (7.0..20.0).contains(&Nav::flat(p, my.pos())) && g.rng.chance(self.lv.nade) {
                 self.toss = Some(p);
+            }
+            if my.team == 1 && g.phase == Phase::Live {
+                // спешить некуда: держит на прицеле место, где враг пропал
+                self.alert = Some(([p[0], p[1] + 1.3, p[2]], 4.0));
+                if self.mode == Mode::Search {
+                    let here = g.players[me].pos();
+                    self.back(g, 1, here);
+                }
+                return;
             }
             self.set_goal(p);
             self.mode = Mode::Search;
@@ -385,18 +414,14 @@ impl Bot {
                     self.set_goal(spot);
                 }
             }
-            _ if matches!(self.mode, Mode::Fetch | Mode::Defuse) => {
-                self.mode = if team == 0 { Mode::Site } else { Mode::Hunt };
-                self.goal = None;
-            }
+            _ if matches!(self.mode, Mode::Fetch | Mode::Defuse) => self.back(g, team, b.eye()),
             _ => {}
         }
         if self.mode == Mode::Search {
             if self.search_t > 0.0 && !self.arrived(&b) {
                 return;
             }
-            self.mode = if team == 0 { Mode::Site } else { Mode::Hunt };
-            self.goal = None;
+            self.back(g, team, b.eye());
         }
         if self.mode == Mode::Route {
             let route = &g.map.routes[self.route];
@@ -438,16 +463,21 @@ impl Bot {
         }
         if self.mode == Mode::Hold {
             let elapsed = if g.phase == Phase::Live { ROUND - g.phase_t } else { 0.0 };
-            if elapsed > self.hold_until {
-                self.mode = Mode::Hunt;
-                self.goal = None;
+            let call = g.call.filter(|c| c.1 > self.heard && g.time - c.1 < 3.0);
+            if let Some((at, t)) = call {
+                // напарник увидел врага: кто свободен, занимает пост поближе к тому месту
+                self.heard = t;
+                let far = Nav::flat(at, [b.x, b.y, b.z]);
+                if (12.0..45.0).contains(&far) && g.rng.chance(HELP) {
+                    self.take_hold(g, Some(at));
+                }
+            } else if elapsed > self.hold_until {
+                // пост надоел: меняет его, но по дому наугад не бродит
+                self.hold_until = elapsed + g.rng.range(25.0, 50.0);
+                self.take_hold(g, None);
             } else if let (None, Some(h)) = (self.goal, self.hold) {
                 self.set_goal(g.map.holds[h].p);
             }
-        }
-        if self.mode == Mode::Hunt && self.arrived(&b) {
-            let pts: Vec<P3> = g.map.holds.iter().map(|h| h.p).collect();
-            self.set_goal(pts[g.rng.below(pts.len())]);
         }
     }
 
@@ -592,7 +622,7 @@ impl Bot {
         } else if let Some((at, t)) = self.alert.filter(|a| a.1 > 0.0) {
             self.alert = Some((at, t - DT));
             look = Some(at);
-            if self.mode == Mode::Hold && t < 0.5 && g.rng.chance(0.006) {
+            if self.mode == Mode::Hold && t < 0.5 && g.rng.chance(0.001) {
                 self.mode = Mode::Search;
                 self.search_t = 6.0;
                 self.set_goal([at[0], at[1] - 1.4, at[2]]);

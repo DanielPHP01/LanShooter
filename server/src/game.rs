@@ -179,7 +179,7 @@ pub struct Game {
     pub round: i32,
     pub score: [i32; 2],
     loss_streak: [i32; 2],
-    time: f64,
+    pub time: f64,
     pub tick_n: u64,
     /// События для следующего снимка, готовыми кусками JSON.
     ev: Vec<String>,
@@ -188,6 +188,8 @@ pub struct Game {
     pub plan: usize,
     /// Два маршрута этого раунда: идти группой безопаснее, чем пятью дорогами поодиночке.
     pub push: [usize; 2],
+    /// Где охранник-бот только что заметил налётчика и когда: напарники слышат это по рации.
+    pub call: Option<(P3, f64)>,
     nades: Vec<Nade>,
     clouds: Vec<Cloud>,
     /// Настройки ведущего: бойцов на сторону и сложность ботов 0–2.
@@ -212,7 +214,7 @@ impl Game {
         let nav = Nav::new(&world, &map.bounds, &seeds);
         let mut g = Game {
             map, world, nav, rng, players: Vec::new(), next_id: 1, phase: Phase::Waiting, phase_t: 0.0, round: 0, score: [0; 2],
-            loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), charge: Charge::None, plan: 0, push: [0; 2],
+            loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), charge: Charge::None, plan: 0, push: [0; 2], call: None,
             nades: vec![], clouds: vec![], size: TEAM_SIZE, diff: 1, bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
             epoch: Instant::now(), dev, quiet, shots: 0,
         };
@@ -575,6 +577,9 @@ impl Game {
         (self.phase, self.phase_t) = (Phase::Freeze, FREEZE);
         self.clear_field();
         self.plan = self.rng.below(2);
+        self.call = None;
+        // посты прошлого раунда никого больше не держат
+        self.players.iter_mut().filter_map(|p| p.bot.as_mut()).for_each(|b| b.hold = None);
         self.push = [0; 2].map(|_| self.rng.below(self.map.routes.len()));
         for team in 0..2 {
             let mut spots = self.map.spawns[team].clone();
@@ -1187,7 +1192,7 @@ mod tests {
         }
     }
     fn balance_of(diff: usize) {
-        let t: Vec<_> = (0..8).map(|k| std::thread::spawn(move || play(k * 3 + 1..k * 3 + 4, diff))).collect();
+        let t: Vec<_> = (0..8).map(|k| std::thread::spawn(move || play(k * 8 + 1..k * 8 + 9, diff))).collect();
         let mut n = std::collections::BTreeMap::new();
         for (k, v) in t.into_iter().flat_map(|t| t.join().unwrap()) {
             *n.entry(k).or_insert(0) += v;
@@ -1277,7 +1282,7 @@ mod tests {
         Peek,
     }
     /// Среднее время до первого попадания и до убийства (не больше 12 с) и доля попаданий.
-    fn range_test(diff: usize, dist: f64, kind: Dummy) -> [f64; 3] {
+    fn range_test(diff: usize, dist: f64, kind: Dummy, post: bool) -> [f64; 3] {
         const N: u64 = 24;
         let (mut first, mut dead, mut shots, mut hits) = (0.0, 0.0, 0, 0);
         for seed in 0..N {
@@ -1286,6 +1291,11 @@ mod tests {
             let (i, j) = (g.idx(a).unwrap(), g.idx(b).unwrap());
             let mut brain = Bot::new(&mut g.rng);
             brain.on_spawn(&mut g, j);
+            if post {
+                // стрелок стоит на своём посту и смотрит туда, откуда выйдет враг
+                let h = brain.hold.unwrap();
+                (g.map.holds[h].p, g.map.holds[h].look) = ([-29.0, 0.0, -45.0], [-29.0, 0.0, -45.0 + dist]);
+            }
             g.players[j].bot = Some(Box::new(brain));
             g.players[j].sim.inv.give_primary(Wpn::Rifle);
             let (mut hit_t, mut kill_t, mut hp) = (12.0, 12.0, 100);
@@ -1341,7 +1351,7 @@ mod tests {
         println!("сложность, метры, мишень: первое попадание, убийство, точность");
         let cases: Vec<(Dummy, f64)> = [Dummy::Stand, Dummy::Strafe, Dummy::Peek].into_iter().flat_map(|k| [10.0, 20.0, 35.0].map(|d| (k, d))).collect();
         let all: Vec<Vec<[f64; 3]>> = std::thread::scope(|s| {
-            let t: Vec<_> = cases.iter().map(|&(kind, dist)| s.spawn(move || (0..3).map(|d| range_test(d, dist, kind)).collect())).collect();
+            let t: Vec<_> = cases.iter().map(|&(kind, dist)| s.spawn(move || (0..3).map(|d| range_test(d, dist, kind, false)).collect())).collect();
             t.into_iter().map(|t| t.join().unwrap()).collect()
         });
         for (&(kind, dist), r) in cases.iter().zip(&all) {
@@ -1355,6 +1365,24 @@ mod tests {
                 assert!(r[0][1] > 6.0, "лёгкий бот успевает убить выглянувшего");
             }
         }
+    }
+
+    /// Охранник на посту встречает врага быстрее, но лёгкий и тут оставляет время ответить.
+    #[test]
+    fn guards_on_post_are_fair() {
+        let cases: Vec<(Dummy, f64)> = [Dummy::Stand, Dummy::Strafe, Dummy::Peek].into_iter().flat_map(|k| [10.0, 20.0].map(|d| (k, d))).collect();
+        std::thread::scope(|s| {
+            for &(kind, dist) in &cases {
+                s.spawn(move || {
+                    for d in 0..3 {
+                        let r = range_test(d, dist, kind, true);
+                        println!("пост {d} {dist:>4} {kind:?}: {:.2} с, {:.2} с, {:.0} %", r[0], r[1], r[2]);
+                        assert!(r[0] > [1.0, 0.45, 0.35][d], "на посту реагирует быстрее человека");
+                        assert!(r[1] > [2.0, 0.9, 0.6][d], "на посту убивает раньше, чем успеешь ответить");
+                    }
+                });
+            }
+        });
     }
 
     #[test]
