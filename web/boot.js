@@ -19,6 +19,12 @@ function pass(fn, data, ...rest) {
   bytes(p, b.length).set(b);
   return fn(p, b.length, ...rest);
 }
+// Без видеокарты браузер рисует процессором: SwiftShader в Chrome, Basic Render в Windows, llvmpipe в Linux.
+if (gl) {
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  const card = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  $('gpu').classList.toggle('hidden', !/swiftshader|basic render|llvmpipe|softpipe/i.test(card));
+}
 const fail = (text) => { $('loading').classList.remove('hidden'); $('loadMsg').textContent = text; };
 
 // ---------- WebGL: объекты живут в таблице, игра держит номера ----------
@@ -28,17 +34,62 @@ function shader(type, src) {
   const s = gl.createShader(type);
   gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src);
   gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('шейдер: ' + gl.getShaderInfoLog(s));
   return s;
+}
+// Сглаживание краёв: кадр рисуется в буфер с четырьмя точками на пиксель, а в конце сводится на экран.
+const aa = { fbo: null, w: 0, h: 0, on: false, format: 0 };
+function aaTarget(w, h, format) {
+  if (aa.fbo) { gl.deleteFramebuffer(aa.fbo); gl.deleteRenderbuffer(aa.color); gl.deleteRenderbuffer(aa.depth); }
+  aa.fbo = gl.createFramebuffer(); aa.color = gl.createRenderbuffer(); aa.depth = gl.createRenderbuffer();
+  aa.w = w; aa.h = h;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, aa.fbo);
+  for (const [r, f, a] of [[aa.color, format, gl.COLOR_ATTACHMENT0], [aa.depth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]]) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, r);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, 4, f, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, a, gl.RENDERBUFFER, r);
+  }
+}
+function aaResolve() {
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, aa.fbo);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  gl.blitFramebuffer(0, 0, aa.w, aa.h, 0, 0, aa.w, aa.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+// Формат буфера должен совпасть с форматом экрана, а он зависит от браузера: пробуем оба. Не вышло — играем без сглаживания.
+function aaProbe() {
+  while (gl.getError()) { /* старые ошибки не наши */ }
+  for (const f of [gl.RGBA8, gl.RGB8]) {
+    aaTarget(canvas.width, canvas.height, f);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    aaResolve();
+    if (!gl.getError() && ok) { aa.format = f; return; }
+  }
+}
+// Время видеокарты на кадр, мс. Замер приходит с опозданием в несколько кадров; если браузер его не даёт — ноль.
+const clock = { ext: gl && gl.getExtension('EXT_disjoint_timer_query_webgl2'), wait: [], free: [], open: false, ms: 0 };
+function clockRead() {
+  while (clock.wait.length && gl.getQueryParameter(clock.wait[0], gl.QUERY_RESULT_AVAILABLE)) {
+    const q = clock.wait.shift();
+    if (!gl.getParameter(clock.ext.GPU_DISJOINT_EXT)) {
+      const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+      clock.ms = clock.ms ? clock.ms * 0.9 + ms * 0.1 : ms;
+    }
+    clock.free.push(q);
+  }
 }
 const graphics = {
   gl_program(vp, vn, fp, fn) {
     const p = gl.createProgram();
     gl.attachShader(p, shader(gl.VERTEX_SHADER, str(vp, vn)));
     gl.attachShader(p, shader(gl.FRAGMENT_SHADER, str(fp, fn)));
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('программа: ' + gl.getProgramInfoLog(p));
+    gl.linkProgram(p); // результат не спрашиваем: вопрос заставил бы ждать, а так драйвер собирает всё параллельно
     return put(p);
+  },
+  gl_check(i) {
+    const p = objs[i];
+    if (gl.getProgramParameter(p, gl.LINK_STATUS)) return;
+    throw new Error('шейдер: ' + [...gl.getAttachedShaders(p).map((s) => gl.getShaderInfoLog(s)), gl.getProgramInfoLog(p)].filter(Boolean).join('; '));
   },
   gl_uniform: (p, n, l) => put(gl.getUniformLocation(objs[p], str(n, l))),
   gl_buffer: () => put(gl.createBuffer()),
@@ -68,6 +119,15 @@ const graphics = {
     if (a) gl.texParameterf(T, a.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(a.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
     return put(t);
   },
+  gl_light_texture(w, h, p, n) {
+    const T = gl.TEXTURE_2D;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(T, gl.createTexture());
+    gl.texImage2D(T, 0, gl.RGB10_A2, w, h, 0, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV, new Uint32Array(mem.buffer, p, n / 4));
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(T, k, v);
+    gl.activeTexture(gl.TEXTURE0);
+  },
+  gl_sampler: (l, unit) => gl.uniform1i(objs[l], unit),
   gl_use: (p) => gl.useProgram(objs[p]),
   gl_bind_vao: (v) => gl.bindVertexArray(objs[v]),
   gl_bind_texture: (t) => gl.bindTexture(gl.TEXTURE_2D_ARRAY, objs[t]),
@@ -77,14 +137,31 @@ const graphics = {
   gl_draw(first, n, indexed) {
     if (indexed) gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, first * 4); else gl.drawArrays(gl.TRIANGLES, first, n);
   },
-  gl_begin(w, h) {
+  gl_begin(w, h, samples) {
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    if (clock.ext) {
+      clockRead();
+      if (clock.wait.length < 6) {
+        const q = clock.free.pop() || gl.createQuery();
+        gl.beginQuery(clock.ext.TIME_ELAPSED_EXT, q);
+        clock.wait.push(q); clock.open = true;
+      }
+    }
+    if (samples && aa.format === 0) { aaProbe(); aa.format ||= -1; }
+    aa.on = samples > 0 && aa.format > 0;
+    if (aa.on && (aa.w !== w || aa.h !== h)) aaTarget(w, h, aa.format);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, aa.on ? aa.fbo : null);
     gl.viewport(0, 0, w, h);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   },
+  gl_end() {
+    if (aa.on) aaResolve();
+    if (clock.open) { gl.endQuery(clock.ext.TIME_ELAPSED_EXT); clock.open = false; }
+  },
+  gl_ms: () => clock.ms,
   gl_clear_depth: () => { gl.depthMask(true); gl.clear(gl.DEPTH_BUFFER_BIT); },
   // смешивание: 0 — нет, 1 — обычная прозрачность, 2 — цвет уже умножен на альфу (альфа 0 = свечение)
   gl_state(blend, write, cull, offset) {
@@ -240,7 +317,7 @@ function listen() {
   const size = () => {
     const d = Math.min(devicePixelRatio || 1, 2);
     overlay.width = innerWidth * d; overlay.height = innerHeight * d; ctx2d.setTransform(d, 0, 0, d, 0, 0);
-    wasm.resize(innerWidth, innerHeight);
+    wasm.resize(innerWidth, innerHeight, devicePixelRatio || 1);
   };
   addEventListener('resize', size);
   // Ctrl+W при приседании закрывает вкладку: пусть браузер переспросит

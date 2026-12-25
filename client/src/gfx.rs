@@ -1,4 +1,5 @@
 //! Отрисовка: карта кусками, небо, модели и плоские спрайты эффектов. Четыре шейдера на всю игру.
+use crate::lightmap;
 use crate::m4::{Camera, M4};
 use crate::models::{Models, Part, STRIDE};
 use crate::sys::*;
@@ -20,20 +21,21 @@ vec3 tone(vec3 c) { return mix(c, 0.7 + 0.8 * (1.0 - exp(-(c - 0.7) / 0.8)), ste
 const MAX_LIGHTS: usize = 4;
 
 const WORLD_VS: &str = "
-layout(location=0) in vec3 p; layout(location=1) in vec2 uv; layout(location=2) in vec3 col; layout(location=3) in float lay;
-uniform mat4 vp; out vec2 v_uv; out vec3 v_col, v_p; out float v_lay; out float v_d;
-void main() { gl_Position = vp * vec4(p, 1.0); v_uv = uv; v_p = p; v_col = col * 1.638375; v_lay = lay; v_d = gl_Position.w; }";
+layout(location=0) in vec3 p; layout(location=1) in vec4 uv; layout(location=2) in float lay;
+uniform mat4 vp; out vec4 v_uv; out vec3 v_p; out float v_lay; out float v_d;
+void main() { gl_Position = vp * vec4(p, 1.0); v_uv = uv; v_p = p; v_lay = lay; v_d = gl_Position.w; }";
 const WORLD_FS: &str = "
 precision highp sampler2DArray;
-in vec2 v_uv; in vec3 v_col, v_p; in float v_lay; in float v_d; out vec4 o;
-uniform sampler2DArray tex; uniform float alpha; uniform float time;
+in vec4 v_uv; in vec3 v_p; in float v_lay; in float v_d; out vec4 o;
+uniform sampler2DArray tex; uniform sampler2D lm; uniform float alpha; uniform float time;
 void main() {
-  vec2 uv = v_uv;
+  vec2 uv = v_uv.xy;
   if (alpha < 1.0) uv += 0.04 * vec2(sin(time + v_uv.y * 9.0), cos(time * 0.8 + v_uv.x * 9.0));
-  vec3 l = v_col;
+  vec3 l = texture(lm, v_uv.zw).rgb * 1.638375;
   if (nl > 0.0) {
     vec3 n = normalize(cross(dFdx(v_p), dFdy(v_p)));
-    for (int i = 0; i < int(nl); i++) {
+    for (int i = 0; i < 4; i++) {
+      if (float(i) >= nl) break;
       vec3 d = lp[i] - v_p; float q = length(d), a = max(0.0, 1.0 - q / lr[i]);
       l += lc[i] * a * a * max(0.15, dot(n, d) / max(q, 0.01));
     }
@@ -67,19 +69,22 @@ void main() {
 
 const MODEL_VS: &str = "
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 col;
-uniform mat4 vp, m; out vec3 v_col, v_n, v_w, v_o; out float v_d; flat out int v_m;
-void main() {
-  vec4 w = m * vec4(p, 1.0); gl_Position = vp * w;
-  v_w = w.xyz; v_n = mat3(m) * n; v_o = p; v_col = col.rgb; v_m = int(col.a * 255.0 + 0.5); v_d = gl_Position.w;
-}";
-/// Свет на бойцах и оружии считается в каждой точке: рассеянный сверху и снизу, солнце, вспышки, блики.
-/// Рисунок поверхности (волокна дерева, насечка, ткань) — от места на модели, поэтому текстур нет.
-const MODEL_FS: &str = "
-in vec3 v_col, v_n, v_w, v_o; in float v_d; flat in int v_m; out vec4 o;
-uniform vec3 eye, up, sun, sunc, au, ad;
+uniform mat4 vp, m; out vec3 v_col, v_n, v_w, v_o, v_k; out float v_d, v_m;
 // сила блика, резкость, отражение комнаты; порядок — как в models::mat
 const vec3 K[11] = vec3[11](vec3(0.03, 6.0, 0.0), vec3(0.6, 34.0, 0.26), vec3(0.2, 26.0, 0.07), vec3(0.2, 18.0, 0.07), vec3(0.1, 12.0, 0.02),
   vec3(0.95, 60.0, 0.5), vec3(0.8, 44.0, 0.42), vec3(1.0, 160.0, 0.9), vec3(0.12, 14.0, 0.04), vec3(0.16, 14.0, 0.05), vec3(0.0));
+void main() {
+  int id = int(col.a * 255.0 + 0.5);
+  vec4 w = m * vec4(p, 1.0); gl_Position = vp * w;
+  v_w = w.xyz; v_n = mat3(m) * n; v_o = p; v_col = col.rgb; v_m = float(id); v_k = K[id]; v_d = gl_Position.w;
+}";
+/// Свет на бойцах и оружии считается в каждой точке: рассеянный сверху и снизу, солнце, вспышки, блики.
+/// Рисунок поверхности (волокна дерева, насечка, ткань) — от места на модели, поэтому текстур нет.
+/// Материал у всех трёх вершин треугольника один (это проверяет тест), поэтому flat не нужен: в Windows браузер
+/// рисует через Direct3D, и там flat стоит дорого.
+const MODEL_FS: &str = "
+in vec3 v_col, v_n, v_w, v_o, v_k; in float v_d, v_m; out vec4 o;
+uniform vec3 eye, up, sun, sunc, au, ad;
 float h(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
 float ns(vec3 x) {
   vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f); vec2 e = vec2(0, 1);
@@ -87,18 +92,19 @@ float ns(vec3 x) {
              mix(mix(h(i + e.xxy), h(i + e.yxy), f.x), mix(h(i + e.xyy), h(i + e.yyy), f.x), f.y), f.z);
 }
 void main() {
-  if (v_m == 10) { o = vec4(fog(v_col, v_d), 1.0); return; }
-  vec3 k = K[v_m], c = v_col, n = normalize(v_n), v = normalize(eye - v_w);
+  int id = int(v_m + 0.5);
+  if (id == 10) { o = vec4(fog(v_col, v_d), 1.0); return; }
+  vec3 k = v_k, c = v_col, n = normalize(v_n), v = normalize(eye - v_w);
   // вблизи — рисунок материала, вдали он только рябит
   float near = 1.0 - smoothstep(1.2, 3.5, v_d);
   if (near > 0.0) {
     float t = 1.0;
-    if (v_m == 1) { t = 0.86 + 0.28 * ns(vec3(v_o.xy * 260.0, v_o.z * 45.0)); k.x *= t * t; k.z *= t; }
-    else if (v_m == 2) { t = 0.58 + 0.34 * ns(vec3(v_o.x * 90.0, v_o.y * 150.0, v_o.z * 7.0)) + 0.5 * ns(vec3(v_o.x * 260.0, v_o.y * 420.0, v_o.z * 16.0)); }
-    else if (v_m == 8) { vec2 q = abs(fract(vec2(v_o.z + v_o.y, v_o.z - v_o.y) * 270.0) - 0.5); t = 0.5 + 1.5 * max(q.x, q.y) * 0.9; }
-    else if (v_m == 9) { t = 0.72 + 0.3 * ns(v_o * 170.0) + 0.26 * ns(v_o * 48.0); }
-    else if (v_m == 0) { t = 0.74 + 0.26 * ns(v_o * vec3(330.0)) + 0.26 * ns(v_o * 26.0); }
-    else if (v_m == 3) { t = 0.9 + 0.2 * ns(v_o * 380.0); }
+    if (id == 1) { t = 0.86 + 0.28 * ns(vec3(v_o.xy * 260.0, v_o.z * 45.0)); k.x *= t * t; k.z *= t; }
+    else if (id == 2) { t = 0.58 + 0.34 * ns(vec3(v_o.x * 90.0, v_o.y * 150.0, v_o.z * 7.0)) + 0.5 * ns(vec3(v_o.x * 260.0, v_o.y * 420.0, v_o.z * 16.0)); }
+    else if (id == 8) { vec2 q = abs(fract(vec2(v_o.z + v_o.y, v_o.z - v_o.y) * 270.0) - 0.5); t = 0.5 + 1.5 * max(q.x, q.y) * 0.9; }
+    else if (id == 9) { t = 0.72 + 0.3 * ns(v_o * 170.0) + 0.26 * ns(v_o * 48.0); }
+    else if (id == 0) { t = 0.74 + 0.26 * ns(v_o * vec3(330.0)) + 0.26 * ns(v_o * 26.0); }
+    else if (id == 3) { t = 0.9 + 0.2 * ns(v_o * 380.0); }
     c *= mix(1.0, t, near);
   }
   vec3 r = reflect(-v, n); float ry = dot(r, up);
@@ -106,12 +112,13 @@ void main() {
   vec3 env = mix(ad * 0.5, au, smoothstep(-0.3, 0.4, ry)) + au * 1.1 * smoothstep(0.55, 0.95, ry);
   float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0);
   vec3 sp = sunc * 1.5 * k.x * pow(max(dot(r, sun), 0.0), k.y) + env * k.z * (0.6 + 1.4 * rim);
-  for (int i = 0; i < int(nl); i++) {
+  for (int i = 0; i < 4; i++) {
+    if (float(i) >= nl) break;
     vec3 d = lp[i] - v_w; float q = length(d), a = max(0.0, 1.0 - q / lr[i]); d /= max(q, 0.01); a *= a;
     l += lc[i] * a * (0.3 + 0.7 * max(dot(n, d), 0.0));
     sp += lc[i] * a * k.x * pow(max(dot(r, d), 0.0), k.y);
   }
-  if (v_m == 6) sp *= c * 1.4;
+  if (id == 6) sp *= c * 1.4;
   o = vec4(fog(c * tone(l) + sp, v_d), 1.0);
 }";
 
@@ -181,8 +188,8 @@ struct Prog {
     u: Vec<(&'static str, i32)>,
 }
 impl Prog {
-    fn new(vs: &str, fs: &str, names: &[&'static str]) -> Prog {
-        let id = gl_program(vs, fs);
+    fn new(id: i32, names: &[&'static str]) -> Prog {
+        gl_check(id);
         Prog { id, u: names.iter().map(|n| (*n, gl_uniform(id, n))).collect() }
     }
     fn at(&self, n: &str) -> i32 {
@@ -240,66 +247,55 @@ pub struct Gfx {
 
 const CHUNK: f64 = 12.0;
 
-impl Gfx {
-    pub fn new(map: &Map, geom: &Geometry, colors: &[u16], models: &Models) -> Gfx {
+/// Шейдеры, которые браузер ещё собирает: карта, небо, модели, спрайты. Просим все сразу и заранее:
+/// пока игра готовит карту, драйвер собирает их в фоне.
+pub struct Shaders([i32; 4]);
+impl Shaders {
+    pub fn start() -> Shaders {
         let fog = |fs: &str| format!("{FOG}{LIGHTS}{fs}");
-        const GLOW: [&str; 13] = ["nl", "lp[0]", "lp[1]", "lp[2]", "lp[3]", "lc[0]", "lc[1]", "lc[2]", "lc[3]", "lr[0]", "lr[1]", "lr[2]", "lr[3]"];
-        let world = Prog::new(WORLD_VS, &fog(WORLD_FS), &[&["vp", "alpha", "time", "fogc"], &GLOW[..]].concat());
-        let sky = Prog::new(SKY_VS, SKY_FS, &["rt", "up", "fw", "sun", "time"]);
-        let model = Prog::new(MODEL_VS, &fog(MODEL_FS), &[&["vp", "m", "sun", "fogc", "eye", "up", "sunc", "au", "ad"], &GLOW[..]].concat());
-        let sprite = Prog::new(SPRITE_VS, SPRITE_FS, &["vp"]);
+        Shaders([gl_program(WORLD_VS, &fog(WORLD_FS)), gl_program(SKY_VS, SKY_FS), gl_program(MODEL_VS, &fog(MODEL_FS)), gl_program(SPRITE_VS, SPRITE_FS)])
+    }
+}
 
-        // карта: вершины подряд, треугольники разложены по квадратам 12×12 м
-        let mut v: Vec<u8> = Vec::with_capacity(geom.verts * 28);
-        let mut cells: Vec<(i64, Vec<u32>, [f64; 3], [f64; 3])> = Vec::new();
+impl Gfx {
+    pub fn new(Shaders([world, sky, model, sprite]): Shaders, map: &Map, geom: &Geometry, colors: &[u16], models: &Models) -> Gfx {
+        // карта: по два треугольника на грань, грани разложены по квадратам 12×12 м
+        let lm = lightmap::build(geom, colors);
+        let mut cells: Vec<(i64, Chunk, Vec<u32>)> = Vec::new();
         let mut water = Vec::new();
-        let mut col = colors.chunks_exact(3);
-        let mut base = 0u32;
-        for g in &geom.groups {
-            for (p, uv) in g.pos.iter().zip(&g.uv) {
-                for c in p.iter().chain(uv) {
-                    v.extend((*c as f32).to_le_bytes());
-                }
-                for c in col.next().unwrap_or(&[0; 3]).iter().chain(&[g.mat as u16]) {
-                    v.extend(c.to_le_bytes());
-                }
+        for q in &lm.quads {
+            let tris = [0, 1, 2, 0, 2, 3].map(|i| q.first + i);
+            if q.mat == Mat::Water {
+                water.extend(tris);
+                continue;
             }
-            if g.mat == Mat::Water {
-                water.extend(g.idx.iter().map(|i| i + base));
-            } else {
-                for t in g.idx.chunks_exact(3) {
-                    let p = t.iter().map(|&i| g.pos[i as usize]);
-                    let mid = p.clone().fold([0.0; 3], |a, q| std::array::from_fn(|k| a[k] + q[k] / 3.0));
-                    let key = (mid[0] / CHUNK).floor() as i64 * 1000 + (mid[2] / CHUNK).floor() as i64;
-                    let i = cells.iter().position(|c| c.0 == key).unwrap_or_else(|| {
-                        cells.push((key, vec![], [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
-                        cells.len() - 1
-                    });
-                    let c = &mut cells[i];
-                    c.1.extend(t.iter().map(|i| i + base));
-                    for q in p {
-                        for k in 0..3 {
-                            c.2[k] = c.2[k].min(q[k]);
-                            c.3[k] = c.3[k].max(q[k]);
-                        }
-                    }
-                }
+            let at = |k: usize| ((q.lo[k] + q.hi[k]) / 2.0 / CHUNK).floor() as i64;
+            let key = at(0) * 1000 + at(2);
+            let i = cells.iter().position(|c| c.0 == key).unwrap_or_else(|| {
+                cells.push((key, Chunk { lo: q.lo, hi: q.hi, first: 0, count: 0 }, vec![]));
+                cells.len() - 1
+            });
+            let (_, c, list) = &mut cells[i];
+            list.extend(tris);
+            for k in 0..3 {
+                c.lo[k] = c.lo[k].min(q.lo[k]);
+                c.hi[k] = c.hi[k].max(q.hi[k]);
             }
-            base += g.pos.len() as u32;
         }
         let mut idx = Vec::new();
-        let chunks = cells.into_iter().map(|(_, list, lo, hi)| {
+        let chunks = cells.into_iter().map(|(_, c, list)| {
             let first = idx.len() as i32;
-            let count = list.len() as i32;
-            idx.extend(list);
-            Chunk { lo, hi, first, count }
+            idx.extend(&list);
+            Chunk { first, count: list.len() as i32, ..c }
         }).collect();
         let water_at = (idx.len() as i32, water.len() as i32);
         idx.extend(water);
-        let world_vao = vao(&v, false, 28, &[(3, FLOAT, 0, 0), (2, FLOAT, 0, 12), (3, USHORT, 1, 20), (1, USHORT, 0, 26)], Some(&idx)).0;
+        let stride = lightmap::FLOATS as i32 * 4;
+        let world_vao = vao(&lm.verts, false, stride, &[(3, FLOAT, 0, 0), (4, FLOAT, 0, 12), (1, FLOAT, 0, 28)], Some(&idx)).0;
+        gl_light_texture(lm.w as i32, lm.h as i32, &lm.px);
 
-        let model_vao = vao(&models.verts, false, STRIDE, &[(3, FLOAT, 0, 0), (3, BYTE, 1, 12), (4, UBYTE, 1, 16)], Some(&models.idx)).0;
-        let (sprite_vao, sprite_buf) = vao(&[], true, 40, &[(3, FLOAT, 0, 0), (3, FLOAT, 0, 12), (4, FLOAT, 0, 24)], None);
+        let model_vao = vao(&models.verts, false, STRIDE, &[(3, FLOAT, 0, 0), (4, BYTE, 1, 12), (4, UBYTE, 1, 16)], Some(&models.idx)).0;
+        let (sprite_vao, sprite_buf) = vao::<f32>(&[], true, 40, &[(3, FLOAT, 0, 0), (3, FLOAT, 0, 12), (4, FLOAT, 0, 24)], None);
 
         // текстуры рисуются сверху вниз, а координата v растёт вверх: переворачиваем строки
         let row = textures::N * 4;
@@ -311,10 +307,31 @@ impl Gfx {
         }
         let tex = gl_texture_array(textures::N as i32, MATS.len() as i32, &px);
         let l = hypot3(map.sun_dir[0], map.sun_dir[1], map.sun_dir[2]);
-        Gfx {
+        const GLOW: [&str; 13] = ["nl", "lp[0]", "lp[1]", "lp[2]", "lp[3]", "lc[0]", "lc[1]", "lc[2]", "lc[3]", "lr[0]", "lr[1]", "lr[2]", "lr[3]"];
+        let world = Prog::new(world, &[&["vp", "alpha", "time", "fogc", "lm"], &GLOW[..]].concat());
+        gl_use(world.id);
+        gl_sampler(world.at("lm"), 1);
+        let sky = Prog::new(sky, &["rt", "up", "fw", "sun", "time"]);
+        let model = Prog::new(model, &[&["vp", "m", "sun", "fogc", "eye", "up", "sunc", "au", "ad"], &GLOW[..]].concat());
+        let sprite = Prog::new(sprite, &["vp"]);
+        let mut gfx = Gfx {
             world, sky, model, sprite, world_vao, model_vao, sprite_vao, sprite_buf, tex, chunks, water: water_at,
             sun: map.sun_dir.map(|v| (v / l) as f32), glows: vec![], calls: 0, tris: 0,
-        }
+        };
+        gfx.warm();
+        gfx
+    }
+    /// Рисует каждым шейдером по треугольнику нулевого размера. Драйвер доделывает шейдер при первом рисовании:
+    /// пусть это случится под надписью «Загрузка», а не при первом выстреле.
+    fn warm(&mut self) {
+        let zero = [0.0; 16];
+        gl_begin(1, 1, 0);
+        self.use_models(&zero);
+        self.part(Part { first: 0, count: 3 }, &zero);
+        let mut s = Sprites::default();
+        s.quad([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 4], Kind::Flat);
+        self.sprites(&zero, &mut s, false);
+        gl_end();
     }
 
     fn draw(&mut self, first: i32, n: i32, indexed: bool) {
@@ -325,9 +342,10 @@ impl Gfx {
         }
     }
 
-    pub fn begin(&mut self, w: i32, h: i32) {
+    /// samples — сглаживание краёв: 0 или 4.
+    pub fn begin(&mut self, w: i32, h: i32, samples: i32) {
         (self.calls, self.tris) = (0, 0);
-        gl_begin(w, h);
+        gl_begin(w, h, samples);
     }
 
     /// Карта и небо. Небо последним: рисуется только там, где карты нет.
@@ -427,7 +445,7 @@ impl Gfx {
 }
 
 /// Буфер вершин с описанием полей (размер, тип, нормировать ли, смещение) и, если нужно, индексами.
-fn vao(data: &[u8], dynamic: bool, stride: i32, attrs: &[(i32, i32, i32, i32)], idx: Option<&[u32]>) -> (i32, i32) {
+fn vao<T: Pod>(data: &[T], dynamic: bool, stride: i32, attrs: &[(i32, i32, i32, i32)], idx: Option<&[u32]>) -> (i32, i32) {
     let (vao, buf) = (gl_vao(), gl_buffer());
     gl_buffer_data(buf, false, data, dynamic);
     for (loc, &(size, ty, norm, off)) in attrs.iter().enumerate() {

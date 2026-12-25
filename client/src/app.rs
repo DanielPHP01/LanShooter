@@ -2,7 +2,7 @@
 use crate::actor::{Actor, Holding, Kit, Seen, ViewModel};
 use crate::audio::Sfx;
 use crate::fx::Fx;
-use crate::gfx::{Gfx, Kind, Sprites};
+use crate::gfx::{Gfx, Kind, Shaders, Sprites};
 use crate::hud::{buy_list, esc, Hud, Row, View};
 use crate::m4::Camera;
 use crate::m4;
@@ -35,14 +35,64 @@ struct Settings {
     sens: f64,
     vol: f64,
 }
-impl Settings {
-    fn scale(&self) -> f64 {
-        match self.quality.as_str() {
-            "low" => 0.5,
-            "med" => 0.75,
-            _ => 1.0,
+/// Картинка: точек кадра на точку окна и сглаживание краёв (0 или 4).
+type Look = (f64, i32);
+/// Ступени «Авто» снизу вверх. На экранах с мелкими точками выше есть ещё одна — в полном разрешении экрана.
+const STEPS: [Look; 6] = [(0.5, 0), (0.625, 0), (0.75, 0), (0.875, 0), (1.0, 0), (1.0, 4)];
+/// Больше точек в кадре не рисуем и на «Высоком»: это 2560×1440.
+const MAX_PIXELS: f64 = 3.7e6;
+
+/// Подбирает ступень раз в секунду по времени видеокарты, а где браузер его не сообщает — по опозданиям кадров.
+struct Auto {
+    step: usize,
+    /// Промежутки между кадрами за последнюю секунду, мс.
+    gaps: Vec<f64>,
+    /// Сколько спокойных секунд подряд и сколько нужно, чтобы подняться.
+    calm: (i32, i32),
+}
+impl Auto {
+    /// Возвращает к/с, когда набралась секунда.
+    fn frame(&mut self, gap: f64, gpu: f64, top: f64) -> Option<f64> {
+        if gap > 250.0 {
+            // вкладку сворачивали: это не тормоза
+            self.gaps.clear();
+            return None;
         }
+        self.gaps.push(gap);
+        let sum: f64 = self.gaps.iter().sum();
+        if sum < 1000.0 {
+            return None;
+        }
+        let mut g = std::mem::take(&mut self.gaps);
+        g.sort_by(f64::total_cmp);
+        // обычный промежуток — частота экрана: 60 Гц, 144 Гц, а у ноутбука от батареи и 48
+        let (avg, usual) = (sum / g.len() as f64, g[g.len() / 10]);
+        let late = g.iter().filter(|&&v| v > usual * 1.5).count() as f64 / g.len() as f64;
+        // видеокарта не успевает сама или занята заметно и кадры уже выпадают
+        let slow = if gpu > 0.0 { gpu > 12.0 || (gpu > 7.0 && avg > usual * 1.06) } else { avg > 21.0 || (avg > 17.5 && late > 0.1) };
+        let cost = |i: usize| {
+            let (k, aa) = Auto::look(i, top);
+            0.15 + k * k * if aa > 0 { 1.4 } else { 1.0 }
+        };
+        let next = self.step + 1;
+        if slow {
+            self.step = self.step.saturating_sub(if avg > 33.0 || gpu > 26.0 { 2 } else { 1 });
+            self.calm = (0, (self.calm.1 * 2).clamp(4, 64));
+        } else if next < STEPS.len() + (top > 1.2) as usize {
+            let room = if gpu > 0.0 { gpu * cost(next) / cost(self.step) < 8.0 } else { next < STEPS.len() && late < 0.03 };
+            self.calm.0 = if room && avg < usual * 1.1 { self.calm.0 + 1 } else { 0 };
+            if self.calm.0 >= self.calm.1 {
+                (self.step, self.calm.0) = (next, 0);
+            }
+        }
+        Some(1000.0 / avg)
     }
+    fn look(step: usize, top: f64) -> Look {
+        STEPS.get(step).copied().unwrap_or((top, 4))
+    }
+}
+
+impl Settings {
     fn save(&self) {
         save(&format!(
             "{{\"name\":{},\"team\":{},\"quality\":{},\"sens\":{},\"vol\":{}}}",
@@ -94,9 +144,11 @@ pub struct App {
     set: Settings,
     test: bool,
     size: (f64, f64),
-    scale: f64,
-    /// Сколько двухсекундных замеров подряд без тормозов и сколько нужно, чтобы вернуть чёткость.
-    calm: (i32, i32),
+    /// Точек экрана на точку окна: в Windows при масштабе 150 % это 1,5.
+    dpr: f64,
+    auto: Auto,
+    /// Картинка из адреса страницы (?look=1,4): для замеров и снимков она не должна меняться сама.
+    fixed: Option<Look>,
 
     // состояние с сервера
     pub playing: bool,
@@ -165,12 +217,12 @@ pub struct App {
     actors: Vec<Actor>,
     spec: i32,
     last: f64,
-    light_t: f64,
+    /// Чей свет обновлять в этом кадре: по одному, чтобы работа шла ровно.
+    light_i: usize,
     my_light: Probe,
     step_t: f64,
     was_reload: f64,
     click_t: f64,
-    fps: (f64, u32),
     load_ms: f64,
     verts: usize,
 }
@@ -190,6 +242,7 @@ fn wrap(a: f64) -> f64 {
 impl App {
     pub fn new(files: Files, cfg: &Json) -> App {
         let t0 = now();
+        let shaders = Shaders::start();
         let map = mansion();
         let world = World::new(&map.boxes);
         let geom = build_geometry(&map, &world, CELL);
@@ -200,7 +253,7 @@ impl App {
             log("actors.glb не читается");
         }
         let kit = Kit::new(&mut models);
-        let gfx = Gfx::new(&map, &geom, &colors, &models);
+        let gfx = Gfx::new(shaders, &map, &geom, &colors, &models);
         let (params, saved) = (cfg.get("params"), cfg.get("saved"));
         let text = |j: &Json, or: &str| if j.str().is_empty() { or.to_string() } else { j.str().to_string() };
         let name = text(params.get("name"), &text(saved.get("name"), &format!("Игрок{}", rnd(100.0, 999.0) as i32)));
@@ -211,18 +264,19 @@ impl App {
             sens: saved.get("sens").opt_num().unwrap_or(1.0).clamp(0.2, 4.0),
             vol: saved.get("vol").opt_num().unwrap_or(0.6).clamp(0.0, 1.0),
         };
+        let fixed = params.get("look").str().split_once(',').and_then(|(k, aa)| Some((k.parse().ok()?, aa.parse().ok()?)));
         let light = Lighter::new(&map);
         let mut app = App {
             kit, gfx, light, faces: geom.faces, colors, world, fx: Fx::default(), sfx: Sfx::default(), hud: Hud::default(), vm: ViewModel::default(),
             radar: Radar::new(&map), charge: Charge::None, fuse: 0.0, beep_t: 0.0, using: 0.0, can_use: false, admin: false, typing: false,
             hurts: vec![], shake: 0.0, nades: vec![],
-            sprites: Sprites::default(), scale: set.scale(), calm: (0, 0), set, test: !matches!(params.get("test"), Json::Null), size: (1.0, 1.0), playing: false, my_id: 0, team: 0,
+            sprites: Sprites::default(), dpr: 1.0, auto: Auto { step: 4, gaps: vec![], calm: (0, 2) }, fixed, set, test: !matches!(params.get("test"), Json::Null), size: (1.0, 1.0), playing: false, my_id: 0, team: 0,
             me: Sim { id: 0, body: Body::new(0.0, 0.0, -42.0, PI), inv: Inventory::default(), frozen: true }, alive: false, hp: 100, armor: 0,
             money: 800, can_buy: false, phase: "waiting".into(), phase_t: 0.0, phase_at: 0.0, round: 0, score: [0; 2], roster: vec![], map,
             team_names: ["Налётчики".into(), "Охрана".into()], snaps: VecDeque::new(), offset: None, pending: vec![], seq: 0, acc: 0.0,
             prev: [0.0; 3], smooth: [0.0; 3], eye: EYE_STAND, dip: 0.0, punch: [0.0; 2], yaw: PI, pitch: 0.0, keys: vec![], mouse: [false; 3], impulse: 0, locked: false, refused: false, free: false, paused: false, cursor: [-1.0; 2],
-            debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_t: 0.0, my_light: Probe::default(), step_t: 0.0,
-            was_reload: 0.0, click_t: 0.0, fps: (0.0, 0), load_ms: 0.0, verts: geom.verts,
+            debug_keys: 0, mouse_d: [0.0; 2], seen: vec![], actors: vec![], spec: 0, last: now(), light_i: 0, my_light: Probe::default(), step_t: 0.0,
+            was_reload: 0.0, click_t: 0.0, load_ms: 0.0, verts: geom.verts,
         };
         app.load_ms = now() - t0;
         app.menu(cfg.get("info"));
@@ -262,7 +316,6 @@ impl App {
                 "name" => self.set.name = v.trim().chars().take(16).collect(),
                 "quality" => {
                     self.set.quality = v.into();
-                    self.scale = self.set.scale();
                     ui_value("inQuality", v);
                     ui_value("inQuality2", v);
                 }
@@ -974,38 +1027,39 @@ impl App {
         self.alive && self.me.inv.sc && self.me.inv.def().scoped.is_some()
     }
 
-    fn quality(&mut self, dt: f64) {
-        self.fps.0 += dt;
-        self.fps.1 += 1;
-        if self.fps.0 >= 2.0 {
-            let avg = self.fps.0 / self.fps.1 as f64;
-            self.hud.text("fps", &format!("{} к/с · {}%", (1.0 / avg).round(), (self.scale * 100.0).round()));
-            if self.set.quality == "auto" {
-                // тормозит — картинка грубее; давно не тормозит — пробуем вернуть, но с каждым разом осторожнее
-                if avg > 0.021 && self.scale > 0.5 {
-                    self.scale = (self.scale - 0.125).max(0.5);
-                    self.calm = (0, (self.calm.1 * 2).clamp(4, 64));
-                } else if avg < 0.018 && self.scale < self.set.scale() {
-                    self.calm.0 += 1;
-                    if self.calm.0 >= self.calm.1 {
-                        self.scale = (self.scale + 0.125).min(self.set.scale());
-                        self.calm.0 = 0;
-                    }
-                }
-            }
-            self.fps = (0.0, 0);
+    /// Предел чёткости: точки экрана, но не больше MAX_PIXELS на кадр.
+    fn sharp(&self) -> f64 {
+        self.dpr.min((MAX_PIXELS / (self.size.0 * self.size.1).max(1.0)).sqrt()).max(1.0)
+    }
+    fn look(&self) -> Look {
+        if let Some(l) = self.fixed {
+            return l;
+        }
+        match self.set.quality.as_str() {
+            "low" => (0.5, 0),
+            "med" => (0.75, 0),
+            "high" => (self.sharp(), 4),
+            _ => Auto::look(self.auto.step, self.sharp()),
+        }
+    }
+    fn quality(&mut self, gap: f64) {
+        let gpu = gl_ms();
+        if let Some(fps) = self.auto.frame(gap, gpu, self.sharp()) {
+            let (k, aa) = self.look();
+            let gpu = if gpu > 0.0 { format!(" · {gpu:.1} мс") } else { String::new() };
+            self.hud.text("fps", &format!("{fps:.0} к/с{gpu} · {:.0}%{}", k * 100.0, if aa > 0 { " · сглаживание" } else { "" }));
         }
     }
 
-    pub fn resize(&mut self, w: f64, h: f64) {
-        self.size = (w, h);
+    pub fn resize(&mut self, w: f64, h: f64, dpr: f64) {
+        (self.size, self.dpr) = ((w, h), dpr);
     }
 
     pub fn frame(&mut self) {
         let t = now();
         let dt = ((t - self.last) / 1000.0).clamp(0.0, 0.1);
+        self.quality(t - self.last);
         self.last = t;
-        self.quality(dt);
         let aim = self.active() && !self.hud.buy_open;
         self.hud.class("body", "aim", aim);
         if aim && self.free && self.cursor[0] >= 0.0 {
@@ -1027,17 +1081,16 @@ impl App {
         self.fx.cam = cam.p;
         self.sfx.listener(cam.p[0], cam.p[2], cam.yaw);
 
-        // свет для бойцов и оружия: пять раз в секунду хватает
-        self.light_t -= dt;
-        let relight = self.light_t <= 0.0;
-        if relight {
-            self.light_t = 0.2;
+        // свет для оружия и бойцов: по одному за кадр, на каждого выходит раз пять в секунду
+        self.light_i = (self.light_i + 1) % (self.actors.len() + 1);
+        if self.light_i == 0 {
             let p = [cam.p[0], cam.p[1] - 0.3, cam.p[2]];
             self.my_light = self.light.probe(&self.map, &self.world, &self.faces, &self.colors, p).at_least(0.5);
         }
-        for a in &mut self.actors {
+        for (i, a) in self.actors.iter_mut().enumerate() {
             let Some(s) = self.seen.iter().find(|s| s.id == a.id) else { continue };
-            if relight {
+            // только что появившемуся свет нужен сразу
+            if self.light_i == i + 1 || a.light.up == [0.0; 3] {
                 let p = [s.p[0], s.p[1] + 1.3, s.p[2]];
                 a.light = self.light.probe(&self.map, &self.world, &self.faces, &self.colors, p).at_least(0.36);
             }
@@ -1081,8 +1134,9 @@ impl App {
     }
 
     fn draw(&mut self, cam: &Camera, dt: f64, time: f64) {
-        let px = |v: f64| (v * self.scale).round().max(1.0) as i32;
-        self.gfx.begin(px(self.size.0), px(self.size.1));
+        let (k, aa) = self.look();
+        let px = |v: f64| (v * k).round().max(1.0) as i32;
+        self.gfx.begin(px(self.size.0), px(self.size.1), aa);
         self.gfx.glows = self.fx.glows();
         self.gfx.world(cam, time);
         let hide = if self.alive { self.my_id } else { self.spec };
@@ -1151,6 +1205,7 @@ impl App {
             };
             self.vm.draw(&mut self.gfx, &self.kit, &mut self.sprites, dt, cam, &hold);
         }
+        gl_end();
         self.mouse_d = [0.0; 2];
     }
 
@@ -1220,9 +1275,9 @@ impl App {
         let ping = self.roster.iter().find(|r| r.id == self.my_id).map_or(0, |r| r.ping);
         let seen: Vec<String> = self.seen.iter().map(|s| format!("[{},{:.2},{:.2},{:.2},{},{}]", s.id, s.p[0], s.p[1], s.p[2], s.alive as u8, s.team)).collect();
         format!(
-            "{{\"verts\":{},\"ms\":{:.0},\"calls\":{},\"tris\":{},\"scale\":{},\"myId\":{},\"team\":{},\"alive\":{},\"hp\":{},\"phase\":{},\"round\":{},\
+            "{{\"verts\":{},\"ms\":{:.0},\"calls\":{},\"tris\":{},\"scale\":{},\"aa\":{},\"gpu\":{:.2},\"myId\":{},\"team\":{},\"alive\":{},\"hp\":{},\"phase\":{},\"round\":{},\
              \"score\":[{},{}],\"players\":{},\"pos\":[{},{},{}],\"look\":[{},{}],\"pending\":{},\"smooth\":{:.4},\"ping\":{ping},\"charge\":{},\"wpn\":{},\"money\":{},\"nades\":{},\"clouds\":{},\"mag\":{},\"speed\":{:.3},\"punch\":[{:.3},{:.3}],\"seen\":[{}]}}",
-            self.verts, self.load_ms, self.gfx.calls, self.gfx.tris, self.scale, self.my_id, self.team, self.alive, self.hp, quote(&self.phase), self.round,
+            self.verts, self.load_ms, self.gfx.calls, self.gfx.tris, self.look().0, self.look().1, gl_ms(), self.my_id, self.team, self.alive, self.hp, quote(&self.phase), self.round,
             self.score[0], self.score[1], self.seen.len(), b.x, b.y, b.z, self.yaw, self.pitch, self.pending.len(),
             hypot3(self.smooth[0], self.smooth[1], self.smooth[2]),
             match self.charge { Charge::None => 0, Charge::Carried(_) => 1, Charge::Dropped(_) => 2, Charge::Planted(_) => 3 },

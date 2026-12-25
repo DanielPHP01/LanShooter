@@ -1,6 +1,6 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif; color: #e9edf2; user-select: none; }
-#view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; image-rendering: pixelated; }
+#view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
 #overlay { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 6; }
 .hidden { display: none !important; }
 /* в бою курсора нет, даже если браузер не дал захватить мышь */

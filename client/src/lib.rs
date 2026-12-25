@@ -6,6 +6,7 @@ mod fx;
 mod gfx;
 mod guns;
 mod hud;
+mod lightmap;
 mod m4;
 mod models;
 mod overlay;
@@ -56,8 +57,8 @@ pub extern "C" fn frame() {
     app(|a| a.frame());
 }
 #[no_mangle]
-pub extern "C" fn resize(w: f64, h: f64) {
-    app(|a| a.resize(w, h));
+pub extern "C" fn resize(w: f64, h: f64, dpr: f64) {
+    app(|a| a.resize(w, h, dpr));
 }
 #[no_mangle]
 pub extern "C" fn playing() -> i32 {

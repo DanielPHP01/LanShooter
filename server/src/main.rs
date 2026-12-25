@@ -15,9 +15,10 @@ use osobnyak_core::mapgeom::{bake_colors, build_geometry, write_bake, CELL};
 use osobnyak_core::movement::DT;
 use osobnyak_core::world::World;
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::TcpListener;
-use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, sync_channel, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PORT: u16 = 8090;
@@ -30,9 +31,18 @@ const HELP: &str = "Особняк 5×5 — сервер игры (Ilbirs Games)
   --www ПАПКА         брать страницу и клиент из папки, а не из программы";
 
 /// Строка журнала со временем по Гринвичу: местный пояс std не знает.
+/// Печатает отдельный поток. Щелчок мышью в окне консоли Windows останавливает вывод, и печать из потока игры
+/// останавливала бы матч у всех. Если очередь полна, строка теряется: журнал не важнее игры.
 pub fn log(s: &str) {
+    static OUT: OnceLock<SyncSender<String>> = OnceLock::new();
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86400;
-    println!("{:02}:{:02}:{:02} {s}", t / 3600, t / 60 % 60, t % 60);
+    let line = format!("{:02}:{:02}:{:02} {s}", t / 3600, t / 60 % 60, t % 60);
+    let out = OUT.get_or_init(|| {
+        let (tx, rx) = sync_channel::<String>(256);
+        std::thread::spawn(move || rx.into_iter().for_each(|l| drop(writeln!(std::io::stdout(), "{l}"))));
+        tx
+    });
+    let _ = out.try_send(line);
 }
 
 struct Args {

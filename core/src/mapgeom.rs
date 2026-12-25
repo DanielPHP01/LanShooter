@@ -91,6 +91,8 @@ pub struct Group {
     pub nrm: Vec<[f64; 3]>,
     pub uv: Vec<[f64; 2]>,
     pub idx: Vec<u32>,
+    /// Сетки граней подряд: первая вершина в этой группе и число клеток по двум осям.
+    pub grids: Vec<[u32; 3]>,
 }
 pub struct Geometry {
     /// По одной группе на материал, в алфавитном порядке материалов.
@@ -127,7 +129,7 @@ impl FaceMap {
 }
 
 pub fn build_geometry(map: &Map, w: &World, cell: f64) -> Geometry {
-    let mut by_mat: Vec<Group> = MATS.iter().map(|&mat| Group { mat, pos: vec![], nrm: vec![], uv: vec![], idx: vec![] }).collect();
+    let mut by_mat: Vec<Group> = MATS.iter().map(|&mat| Group { mat, pos: vec![], nrm: vec![], uv: vec![], idx: vec![], grids: vec![] }).collect();
     let mut culled = 0;
     let mut face_map: Vec<[Option<Grid>; 6]> = Vec::with_capacity(w.boxes.len());
     let at = |f: &Face, a: f64, c: f64| -> [f64; 3] { std::array::from_fn(|i| f.o[i] + f.u[i] * a + f.v[i] * c) };
@@ -164,6 +166,7 @@ pub fn build_geometry(map: &Map, w: &World, cell: f64) -> Geometry {
             let nu = ((lu / cell).ceil() as usize).clamp(1, 160);
             let nv = ((lv / cell).ceil() as usize).clamp(1, 160);
             let base = g.pos.len() as u32;
+            g.grids.push([base, nu as u32, nv as u32]);
             if !b.decor {
                 face_map.last_mut().unwrap()[fi] = Some(Grid { base, nu: nu as u32, nv: nv as u32, m });
             }

@@ -383,6 +383,18 @@ fn triangulate(p: &[[f32; 2]]) -> Vec<u32> {
 mod tests {
     use super::*;
 
+    /// Шейдер рассчитывает на это: материал он берёт из вершин и считает его одинаковым на всём треугольнике.
+    #[test]
+    fn one_material_per_triangle() {
+        let mut m = Models::default();
+        m.load_glb(include_bytes!("../../web/actors.glb")).unwrap();
+        crate::guns::build(&mut m);
+        crate::guns::build_props(&mut m);
+        let of = |i: u32| m.verts[i as usize * STRIDE as usize + 19];
+        assert!(m.idx.len() > 30000);
+        assert!(m.idx.chunks_exact(3).all(|t| of(t[0]) == of(t[1]) && of(t[1]) == of(t[2])));
+    }
+
     #[test]
     fn concave_shapes_keep_their_area() {
         let area = |p: &[[f32; 2]]| triangulate(p).chunks_exact(3).map(|t| {

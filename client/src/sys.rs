@@ -3,6 +3,7 @@ mod raw {
     #[link(wasm_import_module = "env")]
     extern "C" {
         pub fn gl_program(v: *const u8, vn: usize, f: *const u8, fn_: usize) -> i32;
+        pub fn gl_check(p: i32);
         pub fn gl_uniform(p: i32, n: *const u8, l: usize) -> i32;
         pub fn gl_buffer() -> i32;
         pub fn gl_buffer_data(b: i32, index: i32, p: *const u8, n: usize, dynamic: i32);
@@ -10,6 +11,8 @@ mod raw {
         pub fn gl_attr(vao: i32, b: i32, loc: i32, size: i32, ty: i32, norm: i32, stride: i32, off: i32);
         pub fn gl_index(vao: i32, b: i32);
         pub fn gl_texture_array(size: i32, layers: i32, p: *const u8, n: usize) -> i32;
+        pub fn gl_light_texture(w: i32, h: i32, p: *const u8, n: usize);
+        pub fn gl_sampler(l: i32, unit: i32);
         pub fn gl_use(p: i32);
         pub fn gl_bind_vao(v: i32);
         pub fn gl_bind_texture(t: i32);
@@ -17,7 +20,9 @@ mod raw {
         pub fn gl_u3(l: i32, x: f32, y: f32, z: f32);
         pub fn gl_m4(l: i32, p: *const f32);
         pub fn gl_draw(first: i32, n: i32, indexed: i32);
-        pub fn gl_begin(w: i32, h: i32);
+        pub fn gl_begin(w: i32, h: i32, samples: i32);
+        pub fn gl_end();
+        pub fn gl_ms() -> f64;
         pub fn gl_clear_depth();
         pub fn gl_state(blend: i32, write: i32, cull: i32, offset: i32);
 
@@ -63,6 +68,7 @@ macro_rules! bridge {
     };
 }
 bridge! {
+    gl_check(p: i32);
     gl_buffer() -> i32;
     gl_vao() -> i32;
     gl_attr(vao: i32, b: i32, loc: i32, size: i32, ty: i32, norm: i32, stride: i32, off: i32);
@@ -73,7 +79,10 @@ bridge! {
     gl_u1(l: i32, x: f32);
     gl_u3(l: i32, x: f32, y: f32, z: f32);
     gl_draw(first: i32, n: i32, indexed: i32);
-    gl_begin(w: i32, h: i32);
+    gl_sampler(l: i32, unit: i32);
+    gl_begin(w: i32, h: i32, samples: i32);
+    gl_end();
+    gl_ms() -> f64;
     gl_clear_depth();
     gl_state(blend: i32, write: i32, cull: i32, offset: i32);
     au_init(vol: f64);
@@ -96,7 +105,6 @@ bridge! {
 pub const FLOAT: i32 = 0x1406;
 pub const UBYTE: i32 = 0x1401;
 pub const BYTE: i32 = 0x1400;
-pub const USHORT: i32 = 0x1403;
 
 /// Простые числа, которые можно показать как байты: без полей-ссылок и дыр выравнивания.
 pub trait Pod: Copy {}
@@ -116,6 +124,11 @@ pub fn gl_uniform(p: i32, name: &str) -> i32 {
 pub fn gl_texture_array(size: i32, layers: i32, rgba: &[u8]) -> i32 {
     assert_eq!(rgba.len(), (size * size * layers * 4) as usize);
     unsafe { raw::gl_texture_array(size, layers, rgba.as_ptr(), rgba.len()) }
+}
+/// Свет карты: RGB по 10 бит. Привязан один раз ко второму месту, остальные текстуры его не вытесняют.
+pub fn gl_light_texture(w: i32, h: i32, px: &[u32]) {
+    assert_eq!(px.len(), (w * h) as usize);
+    unsafe { raw::gl_light_texture(w, h, px.as_ptr().cast(), std::mem::size_of_val(px)) }
 }
 pub fn gl_m4(l: i32, m: &[f32; 16]) {
     unsafe { raw::gl_m4(l, m.as_ptr()) }
