@@ -29,6 +29,10 @@ button { font: inherit; cursor: pointer; }
 textarea { display: block; width: 100%; margin-top: 6px; padding: 8px 10px; font: 12px/1.4 Consolas, Menlo, monospace; background: #0f1318; color: #fff; border: 1px solid #44505e; resize: none; word-break: break-all; }
 .msg.good { color: #9be27a; }
 .team.wide { width: 100%; margin-top: 10px; }
+.join { display: flex; gap: 8px; margin-top: 12px; }
+.join input { flex: 1; min-width: 0; margin: 0; }
+.pass { font-family: Consolas, Menlo, monospace; letter-spacing: 2px; }
+.join .pass::placeholder { font-family: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif; letter-spacing: 0; }
 .friends { color: #9be27a; font-size: 14px; margin-top: 6px; }
 .keys { margin-top: 14px; font-size: 12px; color: #8494a6; line-height: 1.6; }
 

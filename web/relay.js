@@ -1,6 +1,6 @@
 // Записки между браузерами, которые ещё не знакомы. Идут через публичные серверы сообщений (MQTT 3.1.1), сразу через два:
-// если один не работает, хватит второго. Читать эти серверы может кто угодно, поэтому записки зашифрованы ключом из ссылки,
-// а место, где они лежат, — отпечаток того же ключа. Сама игра здесь не ходит, только знакомство.
+// если один не работает, хватит второго. Читать эти серверы может кто угодно, поэтому записки зашифрованы ключом из пароля
+// игры, а место, где они лежат, — отпечаток того же ключа. Сама игра здесь не ходит, только знакомство.
 const SERVERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
 const enc = new TextEncoder(), dec = new TextDecoder();
 export const randomId = (n = 12) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -69,9 +69,18 @@ function server(url, topic, onNote, onState) {
   return me;
 }
 
-/** Почтовый ящик name в комнате с ключом secret. Записки приходят в on(записка), возможно дважды: серверов два. */
-export async function mailbox(secret, name, on, onState = () => {}) {
-  const hash = async (s) => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s + secret)));
+// Пароль короткий, чтобы его можно было продиктовать. Поэтому ключ из него считается намеренно долго (доли секунды):
+// перебирать все пароли по запискам с публичного сервера выйдет слишком дорого.
+const ROUNDS = 600000;
+async function stretch(pass) {
+  const from = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('Особняк 5×5'), iterations: ROUNDS }, from, 256);
+}
+
+/** Почтовый ящик name в комнате с паролем pass. Записки приходят в on(записка), возможно дважды: серверов два. */
+export async function mailbox(pass, name, on, onState = () => {}) {
+  const secret = new Uint8Array(await stretch(pass));
+  const hash = async (s) => new Uint8Array(await crypto.subtle.digest('SHA-256', join(enc.encode(s), secret)));
   const place = Array.from((await hash('место')).subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
   const key = await crypto.subtle.importKey('raw', await hash('ключ'), 'AES-GCM', false, ['encrypt', 'decrypt']);
   const topic = (to) => `${place}/${to}`;

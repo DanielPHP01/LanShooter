@@ -22,6 +22,10 @@
       <button id="teamA" data-ui="team:-1" class="team">Авто</button>
       <button id="team1" data-ui="team:1" class="team t1">Охрана</button>
     </div>
+    <div id="bots" class="teams">
+      <button id="bots1" data-ui="bots:1" class="team">С ботами</button>
+      <button id="bots0" data-ui="bots:0" class="team">Без ботов</button>
+    </div>
     <label>Качество графики
       <select id="inQuality" data-set="quality">
         <option value="auto">Авто (подстраивается под компьютер)</option>
@@ -58,12 +62,18 @@
     </div>
     <div id="host" class="hidden">
       <b>Вы ведущий</b>
+      <div class="teams">
+        <button id="hbots1" data-ui="bots:1" class="team">С ботами</button>
+        <button id="hbots0" data-ui="bots:0" class="team">Без ботов</button>
+      </div>
+      <div id="botSet">
       <label>Бойцов на сторону (пустые места займут боты)
-        <select id="inSize" data-set="size"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
+        <select id="inSize" data-set="size"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
       </label>
       <label>Боты
         <select id="inDiff" data-set="diff"><option value="0">Лёгкие</option><option value="1">Обычные</option><option value="2">Сильные</option></select>
       </label>
+      </div>
       <button data-ui="restart" class="team">Начать матч заново</button>
     </div>
     <button data-ui="resume" class="play">ПРОДОЛЖИТЬ</button>

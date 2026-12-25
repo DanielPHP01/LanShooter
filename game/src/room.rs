@@ -41,8 +41,12 @@ impl Room {
             let Some(out) = self.waiting.remove(&c) else { return };
             if self.game.is_full() {
                 (out.send)("{\"t\":\"full\"}");
-            } else if let Some(id) = self.game.join(out, m.get("name").str(), m.get("team").opt_num().map_or(-1, |t| t as i32)) {
+                return;
+            }
+            self.game.prefer_first(m);
+            if let Some(id) = self.game.join(out, m.get("name").str(), m.get("team").opt_num().map_or(-1, |t| t as i32)) {
                 self.joined.insert(c, id);
+                self.game.prefer(id, m);
             }
         }
     }

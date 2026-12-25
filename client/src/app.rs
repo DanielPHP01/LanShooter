@@ -31,6 +31,8 @@ const FOV_SCOPE: f64 = 20.0;
 struct Settings {
     name: String,
     team: i32,
+    /// Играть с ботами, если ведущий — я.
+    bots: bool,
     quality: String,
     sens: f64,
     vol: f64,
@@ -95,8 +97,8 @@ impl Auto {
 impl Settings {
     fn save(&self) {
         save(&format!(
-            "{{\"name\":{},\"team\":{},\"quality\":{},\"sens\":{},\"vol\":{}}}",
-            quote(&self.name), self.team, quote(&self.quality), self.sens, self.vol
+            "{{\"name\":{},\"team\":{},\"bots\":{},\"quality\":{},\"sens\":{},\"vol\":{}}}",
+            quote(&self.name), self.team, self.bots as u8, quote(&self.quality), self.sens, self.vol
         ));
     }
 }
@@ -260,6 +262,7 @@ impl App {
         let set = Settings {
             name,
             team: params.get("team").str().parse().ok().or(saved.get("team").opt_num().map(|t| t as i32)).unwrap_or(-1),
+            bots: saved.get("bots").opt_num() != Some(0.0),
             quality: text(saved.get("quality"), "auto"),
             sens: saved.get("sens").opt_num().unwrap_or(1.0).clamp(0.2, 4.0),
             vol: saved.get("vol").opt_num().unwrap_or(0.6).clamp(0.0, 1.0),
@@ -305,7 +308,12 @@ impl App {
         for (id, t) in [("team0", 0), ("teamA", -1), ("team1", 1)] {
             self.hud.class(id, "sel", self.set.team == t);
         }
+        self.show_bots("bots", self.set.bots);
         self.hud.text("sensVal", &format!("{:.2}", self.set.sens));
+    }
+    fn show_bots(&mut self, row: &str, on: bool) {
+        self.hud.class(&format!("{row}1"), "sel", on);
+        self.hud.class(&format!("{row}0"), "sel", !on);
     }
     /// Кнопки и поля страницы: «команда:значение» или «поле=значение».
     pub fn ui(&mut self, ev: &str) {
@@ -335,6 +343,14 @@ impl App {
             "team" => {
                 self.set.team = arg.parse().unwrap_or(-1);
                 self.show_settings();
+            }
+            "bots" => {
+                self.set.bots = arg != "0";
+                self.show_settings();
+                self.set.save();
+                if self.playing {
+                    net_send(&format!("{{\"t\":\"host\",\"bots\":{}}}", self.set.bots as u8));
+                }
             }
             "play" => self.play(),
             "resume" => self.lock(),
@@ -522,7 +538,7 @@ impl App {
 
     // ---------- сеть ----------
     pub fn net_open(&mut self) {
-        net_send(&format!("{{\"t\":\"join\",\"name\":{},\"team\":{}}}", quote(&self.set.name), self.set.team));
+        net_send(&format!("{{\"t\":\"join\",\"name\":{},\"team\":{},\"bots\":{}}}", quote(&self.set.name), self.set.team, self.set.bots as u8));
     }
     pub fn net_close(&mut self) {
         self.playing = false;
@@ -572,6 +588,9 @@ impl App {
     fn on_roster(&mut self, m: &Json) {
         self.admin = m.get("ad").int() == self.my_id;
         self.hud.class("host", "hidden", !self.admin);
+        let bots = m.get("bots").truthy();
+        self.show_bots("hbots", bots);
+        self.hud.class("botSet", "hidden", !bots);
         self.hud.value("inSize", &m.get("size").int().to_string());
         self.hud.value("inDiff", &m.get("diff").int().to_string());
         self.roster = m.get("l").arr().iter().map(|a| Row {
@@ -1218,6 +1237,10 @@ impl App {
             ["Держите E — заложить заряд", "Держите E — обезвредить заряд"][self.team]
         } else if carry && self.phase == "live" && self.phase_t > 100.0 {
             "Заряд у вас: несите его в место А или Б"
+        } else if self.phase == "warm" && self.admin {
+            "Соперников пока нет, разминка. Позовите друга или включите ботов в паузе (Esc)"
+        } else if self.phase == "warm" {
+            "Соперников пока нет, идёт разминка"
         } else {
             ""
         };

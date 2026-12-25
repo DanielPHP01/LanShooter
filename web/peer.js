@@ -1,5 +1,5 @@
 // Игра без сервера, для страницы на GitHub Pages. Матч ведёт вкладка хозяина (host.js), друзья подключаются к ней напрямую
-// по WebRTC. Знакомят браузеры записки через relay.js: в ссылке лежит ключ комнаты, и одной ссылки хватает всем друзьям.
+// по WebRTC. Знакомят браузеры записки через relay.js. Хозяин придумывает пароль, один на всех друзей: кто его ввёл, тот и вошёл.
 // Если серверы записок недоступны, остаётся старый способ: люди сами передают друг другу ссылку и ответный код.
 import { mailbox, randomId, through } from './relay.js';
 const $ = (id) => document.getElementById(id);
@@ -87,11 +87,21 @@ function serve(dc, end) {
   return () => { c?.close(); friends--; show(); };
 }
 
-// Комната: постоянная ссылка. Пока вкладка открыта, по ней заходят сколько угодно раз.
-const ROOM = 'osobnyak.room', MANY = 16;
+// Пароль: без похожих знаков (0 и O, 1, I и L), чтобы его можно было продиктовать.
+const SIGNS = '23456789ABCDEFGHJKMNPQRSTUVWXYZ', SHORT = 6;
+function newPass() {
+  let s = '';
+  while (s.length < 8) for (const b of crypto.getRandomValues(new Uint8Array(16))) if (b < 248 && s.length < 8) s += SIGNS[b % 31];
+  return `${s.slice(0, 4)}-${s.slice(4)}`;
+}
+// Как ни введи — с пробелами, маленькими буквами или русскими «К» и «Е» вместо таких же латинских — пароль тот же.
+const same = (s) => s.normalize('NFKC').toUpperCase().replace(/[^\p{L}\p{N}]/gu, '').replace(/[АВЕКМНОРСТУХ]/g, (c) => 'ABEKMHOPCTYX'['АВЕКМНОРСТУХ'.indexOf(c)]);
+
+// Комната. Пока вкладка открыта, по паролю заходят сколько угодно раз.
+const ROOM = 'osobnyak.room', LAST = 'osobnyak.pass', MANY = 16;
 let room = null, saved = null;
 const guests = new Map(); // друг и номер его попытки → { reply }
-const store = () => { try { localStorage.setItem(ROOM, JSON.stringify(saved)); } catch { /* ссылка проживёт до перезагрузки */ } };
+const store = () => { try { localStorage.setItem(ROOM, JSON.stringify(saved)); } catch { /* пароль проживёт до перезагрузки */ } };
 async function knocked({ from, n, sdp }) {
   if (!/^[0-9a-f]{8,40}$/.test(from) || typeof sdp !== 'string') return;
   const id = `${from}/${+n}`, old = guests.get(id), box = room?.box;
@@ -117,21 +127,21 @@ async function knocked({ from, n, sdp }) {
     box.send(from, g.reply);
   } catch (e) { console.error(e); end(); }
 }
-async function openRoom(fresh) {
-  if (room && !fresh) return;
+async function openRoom(pass) {
+  if (room && !pass) return;
   await closeRoom();
-  if (fresh || !saved?.key) saved = { key: randomId(16) };
+  if (pass || !saved?.pass) saved = { pass: pass || newPass() };
   saved.open = true;
   store();
   const me = room = { box: null, up: false, tried: false };
-  // в двух вкладках одна ссылка вела бы то в одну, то в другую игру
+  // в двух вкладках один пароль вёл бы то в одну, то в другую игру
   const alone = await new Promise((ok) => {
     if (!navigator.locks) return ok(true);
     me.gone = navigator.locks.request(ROOM, { ifAvailable: true }, (lock) => { ok(!!lock); return lock && new Promise((free) => { me.free = free; }); });
   });
   if (room !== me) return me.free?.();
   if (!alone) { room = null; show(); return say('Вход уже открыт в другой вкладке с игрой.'); }
-  const box = await mailbox(saved.key, 'host', knocked, (up) => { me.up = up; if (up) me.tried = true; show(); });
+  const box = await mailbox(same(saved.pass), 'host', knocked, (up) => { me.up = up; if (up) me.tried = true; show(); });
   if (room !== me) { box.close(); return; }
   me.box = box;
   setTimeout(() => { me.tried = true; if (room === me) show(); }, 8000);
@@ -145,17 +155,17 @@ function closeRoom() {
   return old?.gone; // замок отпускается не сразу
 }
 function show() {
-  const open = !!room, link = saved?.key ? `${location.origin}${location.pathname}#r=${saved.key}` : '';
-  const count = friends ? `Друзей в игре: ${friends}. Не закрывайте вкладку: матч идёт в ней.` : open ? 'Вход по ссылке открыт. Не закрывайте вкладку: матч идёт в ней.' : '';
+  const open = !!room;
+  const count = friends ? `Друзей в игре: ${friends}. Не закрывайте вкладку: матч идёт в ней.` : open ? `Вход открыт, пароль ${saved.pass}. Не закрывайте вкладку: матч идёт в ней.` : '';
   for (const e of document.querySelectorAll('.friends')) e.textContent = count;
-  if ($('roomLink')) {
-    $('roomLink').value = open ? link : '';
+  if ($('roomPass')) {
+    if (document.activeElement !== $('roomPass')) $('roomPass').value = saved?.pass || '';
     $('roomShut').textContent = open ? 'Закрыть вход' : 'Открыть вход';
     const bad = open && !room.up && room.tried;
     $('byCode').classList.toggle('hidden', !bad);
     if ($('codeWay').classList.contains('hidden')) {
       if (bad) say('Серверы, которые знакомят браузеры, не отвечают. Пробую ещё, а пока можно соединиться по коду.');
-      else say(!open ? 'Вход закрыт: по ссылке никто не зайдёт.' : !room.up ? 'Открываю вход…' : friends ? `Друзей в игре: ${friends}.` : 'Вход открыт. Ждём друзей.', open);
+      else say(!open ? 'Вход закрыт: по паролю никто не зайдёт.' : !room.up ? 'Открываю вход…' : friends ? `Друзей в игре: ${friends}.` : 'Вход открыт. Ждём друзей.', open);
     }
   }
 }
@@ -230,13 +240,13 @@ function unlinked() {
   $('invite').classList.remove('hidden');
   if (waiting) { waiting.readyState = 3; waiting.onclose?.(); }
 }
-// По ссылке на комнату: предлагаем соединение и повторяем, пока хозяин не ответит. Если связь пропала, всё сначала.
-async function seek(key) {
+// По паролю: предлагаем соединение и повторяем, пока хозяин не ответит. Если связь пропала, всё сначала.
+async function seek(pass) {
   const me = randomId(), sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
   let n = 0, onReply = null, poke = null;
   $('invite').classList.remove('hidden');
   say('Ищу игру друга…', true);
-  const box = await mailbox(key, me, (note) => { if (note.n === n) onReply?.(note.sdp); }, (up) => { if (up) poke?.(); });
+  const box = await mailbox(same(pass), me, (note) => { if (note.n === n) onReply?.(note.sdp); }, (up) => { if (up) poke?.(); });
   for (;;) {
     n++;
     let lost;
@@ -256,7 +266,7 @@ async function seek(key) {
       box.send('host', hello);
       sdp = await Promise.race([reply, sleep(k < 5 ? 1500 : 4000), new Promise((ok) => { poke = () => ok(null); })]);
       if (!sdp && performance.now() - since > 4000) {
-        if (box.ready()) say('Друг ещё не открыл игру. Как только откроет, вы подключитесь сами.', true);
+        if (box.ready()) say('Игры с таким паролем пока нет. Проверьте пароль. Если он верный, ждите: когда друг откроет игру, вы войдёте сами.', true);
         else say('Серверы, которые знакомят браузеры, не отвечают. Проверьте интернет или попросите у друга ссылку с кодом.');
       }
     }
@@ -299,18 +309,20 @@ async function answer(code) {
 }
 
 // ---------- страница ----------
-async function copy(from, button) {
-  $(from).select();
-  try { await navigator.clipboard.writeText($(from).value); } catch { document.execCommand('copy'); }
+async function copy(text, button) {
+  try { await navigator.clipboard.writeText(text); } catch {
+    const t = document.body.appendChild(document.createElement('textarea'));
+    t.value = text; t.select(); document.execCommand('copy'); t.remove();
+  }
   const was = button.textContent;
   button.textContent = 'Скопировано';
   setTimeout(() => { button.textContent = was; }, 1500);
 }
 const HOST = `<h2>Позвать друзей</h2>
-  <label>Отправьте друзьям эту ссылку. Она одна на всех и не меняется: по ней заходят, пока у вас открыта эта страница.
-    <input id="roomLink" readonly></label>
-  <button id="roomCopy" class="play">Скопировать</button>
-  <div class="teams"><button id="roomNew" class="team">Сменить ссылку</button><button id="roomShut" class="team">Закрыть вход</button></div>
+  <label>Пароль, один на всех. Друзья открывают эту же страницу и вводят его в меню.
+    <input id="roomPass" class="pass" maxlength="40" autocomplete="off" spellcheck="false"></label>
+  <button id="roomCopy" class="play">Скопировать пароль</button>
+  <div class="teams"><button id="roomNew" class="team">Новый пароль</button><button id="roomLink" class="team">Скопировать ссылку</button><button id="roomShut" class="team">Закрыть вход</button></div>
   <button id="byCode" class="team wide hidden">Соединиться по коду</button>
   <div id="codeWay" class="hidden">
     <label>1. Отправьте другу эту ссылку. Она на одного человека.<textarea id="peerOut" readonly rows="3"></textarea></label>
@@ -319,8 +331,10 @@ const HOST = `<h2>Позвать друзей</h2>
   </div>
   <div id="peerMsg" class="msg"></div>
   <button id="peerClose" class="team wide">Готово</button>
-  <p class="sub">Отправляйте ссылку только тем, кого зовёте. «Сменить ссылку» отключает старую.</p>`;
-const GUEST = `<h2>Вас зовут в игру</h2>
+  <p class="sub">Можно вписать свой пароль, от ${SHORT} знаков. Ссылка открывает игру сразу с паролем. После смены пароля старый не работает.</p>`;
+const JOIN = `<div class="join"><input id="pass" class="pass" maxlength="40" autocomplete="off" spellcheck="false" placeholder="Пароль от друга"><button id="passGo" class="team">Войти к другу</button></div>`;
+const GUEST = `<h2>Игра с другом</h2>
+  <p id="passNow" class="sub"></p>
   <div id="codeWay" class="hidden">
     <label>Отправьте этот код тому, кто прислал ссылку. Когда он вставит код у себя, это окно закроется само.<textarea id="peerOut" readonly rows="3"></textarea></label>
     <button id="peerCopy" class="play">Скопировать</button>
@@ -353,18 +367,42 @@ export async function setup(module) {
   addEventListener('hashchange', () => location.reload());
   const [, kind, code] = /^#([ir])=(.+)/.exec(location.hash) || [];
   document.body.insertAdjacentHTML('beforeend', `<div id="invite" class="screen hidden"><div class="panel">${code ? GUEST : HOST}</div></div>`);
-  $('peerCopy').onclick = (e) => copy('peerOut', e.target);
+  $('peerCopy').onclick = (e) => copy($('peerOut').value, e.target);
   if (code) {
+    $('bots').classList.add('hidden'); // это решает хозяин игры
     $('peerAlone').onclick = () => { location.hash = ''; };
-    (kind === 'r' ? seek : answer)(code).catch((e) => saying(e, 'Браузер не смог создать соединение.'));
+    let pass = code;
+    if (kind === 'r') {
+      try { pass = decodeURIComponent(code); } catch { /* в самом пароле был знак % */ }
+      $('passNow').textContent = `Пароль: ${pass}`;
+      try { localStorage.setItem(LAST, pass); } catch { /* в следующий раз введут заново */ }
+    }
+    (kind === 'r' ? seek : answer)(pass).catch((e) => saying(e, 'Браузер не смог создать соединение.'));
     return guest;
   }
-  try { saved = JSON.parse(localStorage.getItem(ROOM)); } catch { /* начнём с новой ссылки */ }
+  try { saved = JSON.parse(localStorage.getItem(ROOM)); } catch { /* начнём с нового пароля */ }
   const failed = (e) => saying(e, 'Браузер не смог создать соединение.');
   for (const at of ['lan', 'host']) $(at).insertAdjacentHTML('afterend', '<button class="team wide" data-friend>Позвать друзей</button><div class="friends"></div>');
   document.querySelectorAll('[data-friend]').forEach((b) => { b.onclick = () => { $('invite').classList.remove('hidden'); openRoom().catch(failed); show(); }; });
-  $('roomCopy').onclick = (e) => copy('roomLink', e.target);
-  $('roomNew').onclick = () => openRoom(true).catch(failed);
+  $('lan').insertAdjacentHTML('afterend', JOIN);
+  try { $('pass').value = localStorage.getItem(LAST) || ''; } catch { /* поле останется пустым */ }
+  const enter = () => {
+    const pass = $('pass').value.trim();
+    if (same(pass).length < SHORT) $('menuMsg').textContent = `Введите пароль от друга: в нём не меньше ${SHORT} знаков.`;
+    else location.hash = `r=${encodeURIComponent(pass)}`; // дальше страница откроется заново, уже как гость
+  };
+  $('passGo').onclick = enter;
+  $('pass').onkeydown = (e) => { if (e.key === 'Enter') enter(); };
+  $('roomCopy').onclick = (e) => copy(saved.pass, e.target);
+  $('roomLink').onclick = (e) => copy(`${location.origin}${location.pathname}#r=${encodeURIComponent(saved.pass)}`, e.target);
+  $('roomNew').onclick = () => openRoom(newPass()).catch(failed);
+  $('roomPass').onkeydown = (e) => { if (e.key === 'Enter') e.target.blur(); };
+  $('roomPass').onchange = ({ target }) => {
+    const pass = target.value.trim();
+    if (same(pass).length >= SHORT) return openRoom(pass).catch(failed);
+    target.value = saved.pass;
+    say(`Пароль слишком короткий: нужно не меньше ${SHORT} букв и цифр.`);
+  };
   $('roomShut').onclick = () => {
     if (!room) return openRoom().catch(failed);
     closeRoom();
@@ -376,6 +414,6 @@ export async function setup(module) {
   $('peerNew').onclick = () => { offer?.pc.close(); offer = null; invite().catch(failed); };
   $('peerIn').oninput = (e) => accept(e.target.value);
   $('peerClose').onclick = () => { $('codeWay').classList.add('hidden'); $('invite').classList.add('hidden'); };
-  if (saved?.open) openRoom().catch(failed); // страницу перезагрузили: старая ссылка снова работает
+  if (saved?.open) openRoom().catch(failed); // страницу перезагрузили: пароль снова работает
   return own;
 }

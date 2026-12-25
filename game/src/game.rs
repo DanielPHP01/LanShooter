@@ -191,8 +191,9 @@ pub struct Game {
     pub call: Option<(P3, f64)>,
     nades: Vec<Nade>,
     clouds: Vec<Cloud>,
-    /// Настройки ведущего: бойцов на сторону и сложность ботов 0–2.
+    /// Настройки ведущего: бойцов на сторону, есть ли боты и их сложность 0–2.
     size: usize,
+    bots: bool,
     pub diff: usize,
     bot_name: usize,
     roster_dirty: bool,
@@ -213,7 +214,7 @@ impl Game {
         let mut g = Game {
             map, world, nav, rng, players: Vec::new(), next_id: 1, phase: Phase::Waiting, phase_t: 0.0, round: 0, score: [0; 2],
             loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), charge: Charge::None, plan: 0, push: [0; 2], call: None,
-            nades: vec![], clouds: vec![], size: TEAM_SIZE, diff: 1, bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
+            nades: vec![], clouds: vec![], size: TEAM_SIZE, bots: true, diff: 1, bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
             dev, host, shots: 0,
         };
         g.log(&format!("навигация: {} узлов за {} мс", g.nav.nodes.len(), ((g.host.now)() - t0).round()));
@@ -265,7 +266,7 @@ impl Game {
     /// Подгоняет число ботов под настройки и решает, идёт ли матч: нужны обе стороны и хотя бы один живой игрок.
     fn fit(&mut self) {
         for team in 0..2 {
-            let want = self.size.saturating_sub(self.humans(team));
+            let want = if self.bots { self.size.saturating_sub(self.humans(team)) } else { 0 };
             while self.count(team, |p| p.is_bot) > want {
                 self.remove_bot(team);
             }
@@ -412,7 +413,25 @@ impl Game {
         let local = humans().find(|p| p.out.as_ref().is_some_and(|o| o.ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())));
         local.or(humans().next()).map_or(0, |p| p.sim.id)
     }
+    /// То же до входа самого первого игрока: иначе боты вышли бы на раунд и тут же пропали.
+    pub fn prefer_first(&mut self, m: &Json) {
+        if self.players.iter().all(|p| p.is_bot) {
+            if let Some(b) = m.get("bots").opt_num() {
+                self.bots = b != 0.0;
+            }
+        }
+    }
+    /// Ведущий выбрал в меню игру с ботами или без них. Остальных вошедших об этом не спрашиваем.
+    pub fn prefer(&mut self, id: i32, m: &Json) {
+        if self.admin() == id && m.get("bots").opt_num().is_some_and(|b| (b != 0.0) != self.bots) {
+            self.host_settings(m);
+        }
+    }
     fn host_settings(&mut self, m: &Json) {
+        if let Some(b) = m.get("bots").opt_num() {
+            self.bots = b != 0.0;
+            self.fit();
+        }
         if let Some(n) = m.get("size").opt_num() {
             self.size = n.clamp(0.0, TEAM_SIZE as f64) as usize;
             self.fit();
@@ -1048,8 +1067,8 @@ impl Game {
         let l: Vec<String> = self.players.iter().map(|p| {
             format!("[{},{},{},{},{},{},{},{},{}]", p.sim.id, quote(&p.name), p.team, p.is_bot as u8, p.kills, p.deaths, p.ping, p.alive as u8, p.money)
         }).collect();
-        let msg = format!("{{\"t\":\"r\",\"l\":[{}],\"tn\":[{},{}],\"ad\":{},\"size\":{},\"diff\":{}}}",
-            l.join(","), quote(TEAM_NAMES[0]), quote(TEAM_NAMES[1]), self.admin(), self.size, self.diff);
+        let msg = format!("{{\"t\":\"r\",\"l\":[{}],\"tn\":[{},{}],\"ad\":{},\"size\":{},\"diff\":{},\"bots\":{}}}",
+            l.join(","), quote(TEAM_NAMES[0]), quote(TEAM_NAMES[1]), self.admin(), self.size, self.diff, self.bots as u8);
         self.players.iter().for_each(|p| p.send(&msg));
     }
 
@@ -1485,8 +1504,39 @@ mod tests {
         assert!(g.players[i].alive);
         g.on_message(id, &Json::parse(r#"{"t":"host","size":3}"#).unwrap());
         assert_eq!((g.phase, g.players.len(), g.round), (Phase::Freeze, 6, 1));
+        // то же переключателем: число бойцов при этом не теряется
+        g.on_message(id, &Json::parse(r#"{"t":"host","bots":0}"#).unwrap());
+        assert_eq!((g.phase, g.players.len(), g.size), (Phase::Warm, 1, 3));
+        g.on_message(id, &Json::parse(r#"{"t":"host","bots":1}"#).unwrap());
+        assert_eq!((g.phase, g.players.len(), g.round), (Phase::Freeze, 6, 1));
         g.leave(id);
         assert_eq!((g.phase, g.players.len()), (Phase::Waiting, 6));
+    }
+
+    #[test]
+    fn humans_play_without_bots() {
+        let (mut g, a, _rx) = game(5);
+        let off = Json::parse(r#"{"bots":0}"#).unwrap();
+        g.prefer(a, &off);
+        assert_eq!((g.phase, g.players.len()), (Phase::Warm, 1));
+        // второй живой игрок попадает к соперникам, и начинается настоящий матч один на один
+        let (o, _rb) = sink();
+        let b = g.join(o, "Второй", -1).unwrap();
+        assert_eq!((g.phase, g.players.len()), (Phase::Freeze, 2));
+        assert_ne!(g.players[0].team, g.players[1].team);
+        // выбор не ведущего ничего не меняет
+        g.prefer(b, &Json::parse(r#"{"bots":1}"#).unwrap());
+        assert_eq!(g.players.len(), 2);
+        // раунд играется до конца: закладывать есть кому, и убитый соперник означает победу
+        (0..60 * 6).for_each(|_| g.tick());
+        assert_eq!(g.phase, Phase::Live);
+        assert!(matches!(g.charge, Charge::Carried(_)));
+        let i = g.idx(b).unwrap();
+        g.kill(i, None, BY_FRAG, false);
+        (0..60).for_each(|_| g.tick());
+        assert_eq!((g.phase, g.score.iter().sum::<i32>()), (Phase::End, 1));
+        g.leave(b);
+        assert_eq!((g.phase, g.players.len()), (Phase::Warm, 1));
     }
 
     #[test]
