@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 osobnyak-core = { path = "../core" }
+osobnyak-game = { path = "../game" }
 
 [profile.release]
 opt-level = 3

@@ -6,3 +6,4 @@ description = "Особняк 5×5: сервер игры для локальн�
 
 [dependencies]
 osobnyak-core = { path = "../core" }
+osobnyak-game = { path = "../game" }

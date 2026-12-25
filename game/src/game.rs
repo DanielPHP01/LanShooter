@@ -1,8 +1,8 @@
 //! Авторитетная логика матча: игроки, боты, раунды, экономика, попадания с откатом позиций.
 //! Клиент присылает только нажатия и углы; где он стоит и сколько у него патронов, решает сервер.
 use crate::bots::{Bot, BOT_NAMES};
-use crate::net::Out;
 use crate::rng::Rng;
+use crate::room::{Host, Out};
 use osobnyak_core::json::{quote, Json};
 use osobnyak_core::map::{mansion, Map, Spawn};
 use osobnyak_core::movement::{key, sim_cmd, Body, Cmd, Sim, DT};
@@ -12,7 +12,6 @@ use osobnyak_core::world::{ray_box, World};
 use osobnyak_core::{hypot2, hypot3, r2, r3, round_half_up};
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::time::Instant;
 
 pub const TEAM_NAMES: [&str; 2] = ["Налётчики", "Охрана"];
 pub const TEAM_SIZE: usize = 5;
@@ -143,7 +142,7 @@ impl Player {
     }
     fn send(&self, s: &str) {
         if let Some(o) = &self.out {
-            o.text(s);
+            (o.send)(s);
         }
     }
     /// Где игрок был в момент t (мс): точка ног и присед.
@@ -199,34 +198,31 @@ pub struct Game {
     roster_dirty: bool,
     roster_t: f64,
     ping_t: f64,
-    epoch: Instant,
     dev: bool,
-    pub quiet: bool,
+    host: Host,
     pub shots: u64,
 }
 
 impl Game {
-    pub fn new(rng: Rng, dev: bool, quiet: bool) -> Game {
+    pub fn new(rng: Rng, dev: bool, host: Host) -> Game {
         let map = mansion();
         let world = World::new(&map.boxes);
-        let t0 = Instant::now();
+        let t0 = (host.now)();
         let seeds: Vec<Spawn> = map.spawns.iter().flatten().copied().collect();
         let nav = Nav::new(&world, &map.bounds, &seeds);
         let mut g = Game {
             map, world, nav, rng, players: Vec::new(), next_id: 1, phase: Phase::Waiting, phase_t: 0.0, round: 0, score: [0; 2],
             loss_streak: [0; 2], time: 0.0, tick_n: 0, ev: Vec::new(), charge: Charge::None, plan: 0, push: [0; 2], call: None,
             nades: vec![], clouds: vec![], size: TEAM_SIZE, diff: 1, bot_name: 0, roster_dirty: true, roster_t: 0.0, ping_t: 0.0,
-            epoch: Instant::now(), dev, quiet, shots: 0,
+            dev, host, shots: 0,
         };
-        g.log(&format!("навигация: {} узлов за {} мс", g.nav.nodes.len(), t0.elapsed().as_millis()));
+        g.log(&format!("навигация: {} узлов за {} мс", g.nav.nodes.len(), ((g.host.now)() - t0).round()));
         g.fit();
         g
     }
 
     pub fn log(&self, s: &str) {
-        if !self.quiet {
-            crate::log(s);
-        }
+        (self.host.log)(s);
     }
     fn now_ms(&self) -> f64 {
         round_half_up(self.time * 1000.0)
@@ -433,7 +429,7 @@ impl Game {
 
     pub fn on_message(&mut self, id: i32, m: &Json) {
         let Some(i) = self.idx(id) else { return };
-        let ms = self.epoch.elapsed().as_millis() as f64;
+        let ms = (self.host.now)().floor();
         let admin = self.admin() == id;
         let p = &mut self.players[i];
         match m.get("t").str() {
@@ -1026,7 +1022,7 @@ impl Game {
         self.ping_t += DT;
         if self.ping_t > 1.0 {
             self.ping_t = 0.0;
-            let msg = format!("{{\"t\":\"p\",\"s\":{}}}", self.epoch.elapsed().as_millis());
+            let msg = format!("{{\"t\":\"p\",\"s\":{}}}", (self.host.now)().floor());
             self.players.iter().for_each(|p| p.send(&msg));
         }
         if self.roster_dirty || self.roster_t > 1.0 {
@@ -1130,9 +1126,13 @@ mod tests {
     use super::*;
     use std::f64::consts::PI;
 
-    fn game(seed: u64) -> (Game, i32, std::sync::mpsc::Receiver<Vec<u8>>) {
-        let mut g = Game::new(Rng::new(seed), false, true);
-        let (out, rx) = Out::sink();
+    fn sink() -> (Out, std::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Out { send: Box::new(move |s| drop(tx.send(s.into()))), ip: "тест".into() }, rx)
+    }
+    fn game(seed: u64) -> (Game, i32, std::sync::mpsc::Receiver<String>) {
+        let mut g = Game::new(Rng::new(seed), false, Host { log: |_| {}, now: || 0.0 });
+        let (out, rx) = sink();
         let id = g.join(out, "Тест", 0).unwrap();
         (g, id, rx)
     }
@@ -1156,7 +1156,6 @@ mod tests {
                     }
                 }
                 for m in rx.try_iter() {
-                    let m = String::from_utf8_lossy(&m).into_owned();
                     if let Some(r) = m.split("\"reason\":\"").nth(1).and_then(|r| r.split('"').next()) {
                         *n.entry(r.to_string()).or_insert(0) += 1;
                     }
@@ -1242,7 +1241,7 @@ mod tests {
     }
 
     /// Прокручивает время до нужной фазы.
-    fn until(g: &mut Game, rx: &std::sync::mpsc::Receiver<Vec<u8>>, phase: Phase) {
+    fn until(g: &mut Game, rx: &std::sync::mpsc::Receiver<String>, phase: Phase) {
         for _ in 0..60 * 300 {
             if g.phase == phase {
                 return;
@@ -1253,9 +1252,9 @@ mod tests {
         panic!("фаза {phase:?} не наступила, сейчас {:?}", g.phase);
     }
     /// Живой игрок против пустой охраны с одним безоружным соперником в дальнем углу.
-    fn duel(seed: u64) -> (Game, [i32; 2], [std::sync::mpsc::Receiver<Vec<u8>>; 2]) {
+    fn duel(seed: u64) -> (Game, [i32; 2], [std::sync::mpsc::Receiver<String>; 2]) {
         let (mut g, a, ra) = game(seed);
-        let (o, rb) = Out::sink();
+        let (o, rb) = sink();
         let b = g.join(o, "Сторож", 1).unwrap();
         g.size = 1;
         g.fit();
@@ -1495,11 +1494,11 @@ mod tests {
         let (mut g, _, _rx) = game(3);
         let mut keep = Vec::new();
         for n in 1..10 {
-            let (o, r) = Out::sink();
+            let (o, r) = sink();
             keep.push(r);
             assert!(g.join(o, &format!("Игрок{n}"), -1).is_some());
         }
         assert!(g.is_full() && g.players.len() == 10);
-        assert!(g.join(Out::sink().0, "Лишний", 0).is_none());
+        assert!(g.join(sink().0, "Лишний", 0).is_none());
     }
 }

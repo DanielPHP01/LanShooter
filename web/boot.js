@@ -253,6 +253,8 @@ const page = {
   ov_image(i, x, y, w, h, alpha) { ctx2d.globalAlpha = alpha; ctx2d.imageSmoothingEnabled = false; ctx2d.drawImage(images[i], x, y, w, h); ctx2d.globalAlpha = 1; },
 };
 
+// Как подключиться к матчу. Обычно он в программе-сервере; если страница лежит там, где сервера нет, это заменит peer.js.
+let dial = () => new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
 const system = {
   log: (p, n) => console.log(str(p, n)),
   panic: (p, n) => { const s = str(p, n); console.error(s); fail('Игра остановилась из-за ошибки. Обновите страницу.'); },
@@ -262,7 +264,7 @@ const system = {
   save: (p, n) => { try { localStorage.setItem(STORE, str(p, n)); } catch { /* хранилище закрыто — играем без настроек */ } },
   net_connect() {
     if (ws) { ws.onclose = null; ws.close(); }
-    const w = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+    const w = ws = dial();
     w.onopen = () => wasm.net_open();
     w.onmessage = (e) => { if (ws === w) pass(wasm.net_message, e.data); };
     w.onclose = () => { if (ws === w) { ws = null; wasm.net_close(); } };
@@ -272,6 +274,7 @@ const system = {
     if (!on) { if (document.pointerLockElement) document.exitPointerLock(); return; }
     queueMicrotask(() => grab(everLocked)); // не изнутри вызова wasm: ответ может прийти сразу
   },
+  host_send() { /* матч работает в другой копии игры, см. host.js */ },
 };
 
 // ---------- ввод ----------
@@ -303,7 +306,7 @@ function listen() {
   document.documentElement.addEventListener('mouseleave', () => wasm.mouse_move(0, 0, -1, -1));
   document.addEventListener('mousedown', (e) => wasm.mouse_button(e.button, 1));
   document.addEventListener('mouseup', (e) => wasm.mouse_button(e.button, 0));
-  document.addEventListener('contextmenu', (e) => e.preventDefault());
+  document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
   document.addEventListener('wheel', (e) => wasm.wheel(Math.sign(e.deltaY)), { passive: true });
   document.addEventListener('pointerlockchange', () => {
     const on = document.pointerLockElement === canvas;
@@ -328,13 +331,15 @@ function listen() {
 async function start() {
   if (!gl) throw new Error('Браузер не поддерживает WebGL2. Обновите браузер или включите аппаратное ускорение.');
   const get = async (u) => { const r = await fetch(u, { cache: 'no-cache' }); if (!r.ok) throw new Error(`не загрузился ${u}`); return r.arrayBuffer(); };
-  const [code, bake, actors, info] = await Promise.all(['/game.wasm', '/bake.bin', '/actors.glb', '/info.json'].map(get));
-  const { instance } = await WebAssembly.instantiate(code, { env: { ...graphics, ...sound, ...page, ...system } });
+  const [code, bake, actors, info] = await Promise.all(['game.wasm', 'bake.bin', 'actors.glb', 'info.json'].map(get));
+  const { instance, module } = await WebAssembly.instantiate(code, { env: { ...graphics, ...sound, ...page, ...system } });
   wasm = instance.exports; mem = wasm.memory;
   [bake, actors].forEach((f, i) => pass(wasm.file, f, i));
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(STORE)); } catch { /* настройки испорчены — берём обычные */ }
-  pass(wasm.start, JSON.stringify({ params, saved, info: JSON.parse(dec.decode(info)) }));
+  const site = JSON.parse(dec.decode(info));
+  if (site.host === 'browser') dial = (await import('./peer.js')).setup(module);
+  pass(wasm.start, JSON.stringify({ params, saved, info: site }));
   listen();
   $('loading').classList.add('hidden');
   const loop = () => { requestAnimationFrame(loop); wasm.frame(); };

@@ -1,0 +1,8 @@
+[package]
+name = "osobnyak-game"
+version = "2.0.0"
+edition = "2021"
+description = "Матч целиком: правила, боты, подключения. Работает и в программе-сервере, и в браузере"
+
+[dependencies]
+osobnyak-core = { path = "../core" }

@@ -1,5 +1,6 @@
 //! HTTP и WebSocket (RFC 6455) поверх std: два потока на игрока, без внешних библиотек.
 use osobnyak_core::json::Json;
+use osobnyak_game::room::Out;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -20,23 +21,6 @@ pub enum Event {
     Open(u64, Out),
     Msg(u64, Json),
     Close(u64),
-}
-
-/// Очередь на отправку одному игроку.
-pub struct Out {
-    tx: SyncSender<Vec<u8>>,
-    pub ip: String,
-}
-impl Out {
-    /// Если игрок не успевает принимать, сообщение теряется: свежий снимок важнее старого.
-    pub fn text(&self, s: &str) {
-        let _ = self.tx.try_send(frame(1, s.as_bytes()));
-    }
-    #[cfg(test)]
-    pub fn sink() -> (Out, Receiver<Vec<u8>>) {
-        let (tx, rx) = sync_channel(QUEUE);
-        (Out { tx, ip: "тест".into() }, rx)
-    }
 }
 
 pub struct Files {
@@ -178,7 +162,10 @@ fn websocket(mut s: TcpStream, rq: Request, tx: &Sender<Event>, next: &AtomicU64
     let (out, queue) = sync_channel(QUEUE);
     let w = s.try_clone()?;
     std::thread::Builder::new().stack_size(128 * 1024).spawn(move || writer(w, queue))?;
-    if tx.send(Event::Open(id, Out { tx: out.clone(), ip })).is_err() {
+    let q = out.clone();
+    // если игрок не успевает принимать, сообщение теряется: свежий снимок важнее старого
+    let send = Box::new(move |s: &str| drop(q.try_send(frame(1, s.as_bytes()))));
+    if tx.send(Event::Open(id, Out { send, ip })).is_err() {
         return Ok(());
     }
     let r = reader(&mut s, rq.rest, id, &out, tx);

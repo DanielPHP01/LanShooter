@@ -57,6 +57,7 @@ mod raw {
         pub fn net_connect();
         pub fn net_send(p: *const u8, n: usize);
         pub fn mouse_lock(on: i32);
+        pub fn host_send(c: u32, p: *const u8, n: usize);
     }
 }
 
@@ -175,6 +176,10 @@ pub fn save(s: &str) {
 }
 pub fn net_send(s: &str) {
     unsafe { raw::net_send(s.as_ptr(), s.len()) }
+}
+/// Сообщение матча игроку с соединением c (см. host.rs).
+pub fn host_send(c: u32, s: &str) {
+    unsafe { raw::host_send(c, s.as_ptr(), s.len()) }
 }
 pub fn mouse_lock(on: bool) {
     unsafe { raw::mouse_lock(on as i32) }

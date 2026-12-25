@@ -1,0 +1,29 @@
+# Собирает и публикует страницу игры: https://danielphp01.github.io/LanShooter/
+# Страница обновляется сама после каждого изменения в main. Если проверки не прошли, остаётся прежняя.
+name: Страница игры
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --offline --release
+      - run: cargo run --offline --release -p osobnyak -- --site site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

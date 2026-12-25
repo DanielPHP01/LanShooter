@@ -1,22 +1,19 @@
 //! «Особняк 5×5»: сервер одним файлом. Раздаёт клиент (он встроен в программу) и ведёт матч.
 //!
-//! osobnyak [порт] [--local] [--no-open] [--dev] [--www ПАПКА]
-mod bots;
-mod game;
+//! osobnyak [порт] [--local] [--no-open] [--dev] [--www ПАПКА] [--site ПАПКА]
 mod lan;
 mod net;
-mod rng;
 
-use game::Game;
 use net::{Event, Files};
 use osobnyak_core::json::quote;
 use osobnyak_core::map::mansion;
 use osobnyak_core::mapgeom::{bake_colors, build_geometry, write_bake, CELL};
-use osobnyak_core::movement::DT;
 use osobnyak_core::world::World;
-use std::collections::HashMap;
+use osobnyak_game::rng::Rng;
+use osobnyak_game::room::{Host, Room};
 use std::io::Write;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +25,8 @@ const HELP: &str = "Особняк 5×5 — сервер игры (Ilbirs Games)
   --local             пускать только с этого компьютера
   --no-open           не открывать браузер
   --dev               команды для проверок (телепорт, неуязвимость)
-  --www ПАПКА         брать страницу и клиент из папки, а не из программы";
+  --www ПАПКА         брать страницу и клиент из папки, а не из программы
+  --site ПАПКА        записать в папку страницу, которой сервер не нужен (для GitHub Pages), и выйти";
 
 /// Строка журнала со временем по Гринвичу: местный пояс std не знает.
 /// Печатает отдельный поток. Щелчок мышью в окне консоли Windows останавливает вывод, и печать из потока игры
@@ -50,10 +48,11 @@ struct Args {
     local: bool,
     open: bool,
     dev: bool,
-    www: Option<std::path::PathBuf>,
+    www: Option<PathBuf>,
+    site: Option<PathBuf>,
 }
 fn args() -> Result<Args, String> {
-    let mut a = Args { port: None, local: false, open: true, dev: false, www: None };
+    let mut a = Args { port: None, local: false, open: true, dev: false, www: None, site: None };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -61,6 +60,7 @@ fn args() -> Result<Args, String> {
             "--no-open" => a.open = false,
             "--dev" => a.dev = true,
             "--www" => a.www = Some(it.next().ok_or("после --www нужна папка")?.into()),
+            "--site" => a.site = Some(it.next().ok_or("после --site нужна папка")?.into()),
             "--help" | "-h" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -99,6 +99,24 @@ fn bake() -> Vec<u8> {
     out
 }
 
+type Embedded = Vec<(&'static str, &'static str, Arc<[u8]>)>;
+fn embedded() -> Embedded {
+    macro_rules! web {
+        ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
+    }
+    web!["index.html", "style.css", "boot.js", "peer.js", "host.js", "game.wasm", "actors.glb"]
+}
+
+/// Та же игра без сервера: матч ведёт сама страница (web/host.js), поэтому хватает хостинга, который только отдаёт файлы.
+fn site(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (path, _, data) in embedded() {
+        std::fs::write(dir.join(&path[1..]), data)?;
+    }
+    std::fs::write(dir.join("bake.bin"), bake())?;
+    std::fs::write(dir.join("info.json"), "{\"urls\":[],\"host\":\"browser\"}")
+}
+
 fn main() {
     let r = args().and_then(run);
     if let Err(e) = r {
@@ -113,6 +131,11 @@ fn main() {
 }
 
 fn run(a: Args) -> Result<(), String> {
+    if let Some(dir) = &a.site {
+        site(dir).map_err(|e| format!("не удалось записать {}: {e}", dir.display()))?;
+        println!("страница записана в {}", dir.display());
+        return Ok(());
+    }
     let listener = listen(&a)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     // адрес меняется вместе с сетью (другой Wi-Fi, вставили кабель), поэтому каждый раз спрашиваем заново
@@ -123,13 +146,13 @@ fn run(a: Args) -> Result<(), String> {
     };
     let info = move || format!("{{\"urls\":[{}]}}", urls().iter().filter(|u| !u.1).map(|u| quote(&u.0)).collect::<Vec<_>>().join(","));
 
-    macro_rules! web {
-        ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
-    }
-    let mut embedded = web!["index.html", "style.css", "boot.js", "game.wasm", "actors.glb"];
+    let mut embedded = embedded();
     embedded.push(("/bake.bin", "application/octet-stream", bake().into()));
     let files = Arc::new(Files { embedded, www: a.www.clone(), info: Box::new(info) });
-    let mut game = Game::new(rng::Rng::from_os(), a.dev, false);
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now);
+    let now = || START.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let mut room = Room::new(Rng::from_os(), a.dev, Host { log, now });
     let (tx, rx) = channel();
     std::thread::spawn(move || net::serve(listener, files, tx));
 
@@ -158,51 +181,18 @@ fn run(a: Args) -> Result<(), String> {
         lan::open_browser(&format!("http://localhost:{port}"));
     }
 
-    // Соединение без игрока ждёт сообщения join; после него номер соединения ведёт к номеру игрока.
-    let mut waiting = HashMap::new();
-    let mut joined: HashMap<u64, i32> = HashMap::new();
-    let (mut last, mut acc) = (Instant::now(), 0.0);
+    let mut last = Instant::now();
     loop {
         for e in rx.try_iter() {
             match e {
-                Event::Open(c, out) => {
-                    waiting.insert(c, out);
-                }
-                Event::Msg(c, m) => {
-                    if let Some(&id) = joined.get(&c) {
-                        game.on_message(id, &m);
-                    } else if m.get("t").str() == "join" {
-                        if let Some(out) = waiting.remove(&c) {
-                            let full = game.is_full();
-                            if full {
-                                out.text("{\"t\":\"full\"}");
-                            } else if let Some(id) = game.join(out, m.get("name").str(), m.get("team").opt_num().map_or(-1, |t| t as i32)) {
-                                joined.insert(c, id);
-                            }
-                        }
-                    }
-                }
-                Event::Close(c) => {
-                    waiting.remove(&c);
-                    if let Some(id) = joined.remove(&c) {
-                        game.leave(id);
-                    }
-                }
+                Event::Open(c, out) => room.open(c, out),
+                Event::Msg(c, m) => room.message(c, &m),
+                Event::Close(c) => room.close(c),
             }
         }
         let now = Instant::now();
-        acc += (now - last).as_secs_f64();
+        room.advance((now - last).as_secs_f64());
         last = now;
-        let mut n = 0;
-        while acc >= DT && n < 10 {
-            game.tick();
-            acc -= DT;
-            n += 1;
-        }
-        if n == 10 {
-            // компьютер спал или завис: не догоняем пропущенное
-            acc = 0.0;
-        }
         std::thread::sleep(Duration::from_millis(2));
     }
 }

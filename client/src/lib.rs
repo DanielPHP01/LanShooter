@@ -5,6 +5,7 @@ mod audio;
 mod fx;
 mod gfx;
 mod guns;
+mod host;
 mod hud;
 mod lightmap;
 mod m4;
