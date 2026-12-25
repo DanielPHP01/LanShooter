@@ -20,8 +20,16 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test --offline --release
-      - run: cargo run --offline --release -p osobnyak -- --site site
+      # Выключатель: слово on или off в switch.txt. Выключенная страница не ждёт ни сборки, ни проверок.
+      - id: switch
+        run: echo "now=$(head -n 1 switch.txt | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - if: steps.switch.outputs.now != 'off'
+        run: cargo test --offline --release
+      - if: steps.switch.outputs.now != 'off'
+        run: cargo run --offline --release -p osobnyak -- --site site
+      - if: steps.switch.outputs.now == 'off'
+        run: mkdir site && cp web/off.html site/index.html
+      - run: cp switch.txt web/off.html site/
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site

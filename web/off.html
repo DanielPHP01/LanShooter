@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Особняк 5×5 — игра выключена</title>
+<style>
+body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0b0e12; color: #e9edf2; font-family: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif; }
+main { max-width: 420px; padding: 26px 30px; background: #1b2129; border: 2px solid #3b4654; }
+h1 { margin: 0 0 10px; color: #f3d9a4; }
+p { margin: 0; color: #a9b6c4; }
+</style>
+</head>
+<body>
+<main><h1>Игра выключена</h1><p>Как только её включат, эта страница откроет её сама.</p></main>
+<script>
+// Ждём, пока в switch.txt снова не будет off. Добавка к адресу нужна, чтобы браузер не показал старую копию страницы.
+setInterval(async () => {
+  try {
+    const r = await fetch('switch.txt', { cache: 'no-store' });
+    if (r.ok && !/^\s*off\b/i.test(await r.text())) location.replace('./?' + Date.now() + location.hash);
+  } catch { /* нет сети — спросим ещё раз */ }
+}, 20000);
+</script>
+</body>
+</html>

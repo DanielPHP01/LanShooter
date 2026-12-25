@@ -338,7 +338,7 @@ async function start() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(STORE)); } catch { /* настройки испорчены — берём обычные */ }
   const site = JSON.parse(dec.decode(info));
-  if (site.host === 'browser') dial = (await import('./peer.js')).setup(module);
+  if (site.host === 'browser') dial = await (await import('./peer.js')).setup(module);
   pass(wasm.start, JSON.stringify({ params, saved, info: site }));
   listen();
   $('loading').classList.add('hidden');

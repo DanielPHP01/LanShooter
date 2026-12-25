@@ -104,7 +104,7 @@ fn embedded() -> Embedded {
     macro_rules! web {
         ($($f:literal),*) => { vec![$((concat!("/", $f), net::mime($f), Arc::from(&include_bytes!(concat!("../../web/", $f))[..]))),*] };
     }
-    web!["index.html", "style.css", "boot.js", "peer.js", "host.js", "game.wasm", "actors.glb"]
+    web!["index.html", "style.css", "boot.js", "peer.js", "relay.js", "host.js", "game.wasm", "actors.glb"]
 }
 
 /// Та же игра без сервера: матч ведёт сама страница (web/host.js), поэтому хватает хостинга, который только отдаёт файлы.
